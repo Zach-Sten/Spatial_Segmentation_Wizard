@@ -11,14 +11,11 @@ This pipeline was built primarily for Xenium datasets and is designed for the de
 ## Comparisons:
 Every new segmentation mask can be loaded into Xenium Explorer for a quick visual check.
 <p align="center">
-  <img src="img/comparison_1.png" width="1000">
+  <img src="img/Segmentation_comparison.png" width="1000">
 </p>
 
 #### Annotations:
 If a reference dataset (in the anndata format) is available, the wizard can run a random forest classifier to automatically annotate cells across various segmentation methods. This is particularly important for comparing purity of clusters / annotations identified by the classifier. The classifier can use counts or rank based gene expression matrices for learning the boundaries between cell types given a column in the .obs contains the cell labels. We recommend using coarser annotations for these steps rather than fine level clusters. These annotations are not intended to replace de novo annotations but also come with confidence intervals to give a sense of how confident the model was in its annotation. Keeping in mind that if reference and xenium datasets are mismatched in tissue type and expected cell types... the confidence values will appear misleading.
-<p align="center">
-  <img src="img/annot_comparison_1.png" width="1000">
-</p>
 
 ## Current available methods:
 **Working:**
