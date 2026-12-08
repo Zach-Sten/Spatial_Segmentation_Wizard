@@ -6,6 +6,8 @@ An interactive pipeline developed at UCSF for running and benchmarking 10 unique
 
 This pipeline was built primarily for Xenium datasets and is designed for the default file structure coming off the 10x Xenium instrument. We hope in the future to expand its capabilities to other transcriptomic and proteomic assays.
 
+🚨 Now available: A claude skill file for troubleshooting aspects of the pipeline 🚨
+
 ## Comparisons:
 Every new segmentation mask can be loaded into Xenium Explorer for a quick visual check.
 <p align="center">
