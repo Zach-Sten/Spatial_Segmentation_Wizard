@@ -58,8 +58,32 @@ def prepare_fastreseg_reference(reference_path: str, celltype_col: str, cache_di
     return profiles_csv
 
 
+def cell_labels(label_source: str, sample_dir: Path, adata) -> pd.Series:
+    """Cell type (or cluster) label per cell of the source segmentation, NaN where unlabelled.
+
+    "model": pred_cell_type written into the source h5ad by the classifier.
+    "xenium_clusters": 10x graph-based clusters; they only match 10x cell IDs.
+    """
+    cells = adata.obs_names.astype(str)
+    if label_source == "xenium_clusters":
+        path = Path(sample_dir) / "analysis/clustering/gene_expression_graphclust/clusters.csv"
+        if not path.exists():
+            raise FileNotFoundError(f"10x clusters not found: {path} (unpack analysis.tar.gz?)")
+        c = pd.read_csv(path, dtype={"Barcode": str}).set_index("Barcode")["Cluster"]
+        labels = ("cluster_" + c.astype(str)).reindex(cells)
+    elif label_source == "model":
+        if "pred_cell_type" not in adata.obs.columns:
+            raise ValueError("Source h5ad has no pred_cell_type: run the classifier on it first")
+        labels = pd.Series(adata.obs["pred_cell_type"].astype(object).values, index=cells)
+    else:
+        raise ValueError(f"Unknown label_source: {label_source}")
+    if labels.notna().sum() == 0:
+        raise ValueError(f"No cell of the source segmentation has a '{label_source}' label")
+    return labels
+
+
 @timed("Stage 1: Export inputs for R")
-def export_inputs(source_dir: Path, sample_dir: Path, inputs_dir: Path):
+def export_inputs(source_dir: Path, sample_dir: Path, inputs_dir: Path, label_source: str = "model"):
     """Load source h5ad and raw transcripts → export R-readable files."""
     import scanpy as sc
     import scipy.sparse as sp
@@ -76,6 +100,12 @@ def export_inputs(source_dir: Path, sample_dir: Path, inputs_dir: Path):
     adata = sc.read_h5ad(h5ad_path)
     print(f"[INFO] {adata.n_obs} cells × {adata.n_vars} genes")
 
+    # Unlabelled cells are left out; their transcripts count as extracellular below
+    labels = cell_labels(label_source, sample_dir, adata)
+    adata = adata[labels.notna().values].copy()
+    labels = labels.dropna()
+    print(f"[INFO] Labels from {label_source}: {adata.n_obs} cells, {labels.nunique()} types")
+
     # ── counts.mtx (stored as genes × cells so R can readMM and transpose) ──
     X = adata.X
     X = X if sp.issparse(X) else sp.csr_matrix(X)
@@ -86,16 +116,7 @@ def export_inputs(source_dir: Path, sample_dir: Path, inputs_dir: Path):
     print(f"[INFO] Counts exported: {adata.n_obs} cells × {adata.n_vars} genes")
 
     # ── clust.csv (cell_id → cell_type) ──
-    if "predicted_cell_type" in adata.obs.columns:
-        clust_df = adata.obs[["predicted_cell_type"]].copy()
-        clust_df.columns = ["cell_type"]
-        print(f"[INFO] Using predicted_cell_type ({clust_df['cell_type'].nunique()} types)")
-    else:
-        clust_df = pd.DataFrame({"cell_type": "unknown"}, index=adata.obs_names)
-        print("[WARN] predicted_cell_type not found — using 'unknown' for all cells")
-    clust_df.index = clust_df.index.astype(str)
-    clust_df.index.name = "cell_id"
-    clust_df.to_csv(inputs_dir / "clust.csv")
+    labels.rename("cell_type").rename_axis("cell_id").to_csv(inputs_dir / "clust.csv")
 
     # ── transcripts.csv from raw Xenium sample_dir ──
     trans_parquet = Path(sample_dir) / "transcripts.parquet"
@@ -139,7 +160,7 @@ def export_inputs(source_dir: Path, sample_dir: Path, inputs_dir: Path):
         raw_ids.isin({"UNASSIGNED", "nan", "None", ""})
         | (pd.to_numeric(raw_ids, errors="coerce") == 0)
     )
-    raw_ids[extracellular_mask] = "0"
+    raw_ids[extracellular_mask | ~raw_ids.isin(adata.obs_names.astype(str))] = "0"
     trans_df["CellId"] = raw_ids
 
     n_in_cell = (trans_df["CellId"] != "0").sum()
@@ -256,7 +277,7 @@ def build_output(output_dir: Path, sample_id: str):
 
 @timed("Stage 4: Export to Xenium Explorer")
 def export_to_explorer(sample_dir: Path, output_dir: Path, sample_id: str,
-                       explorer_mode: str = "+cb"):
+                       explorer_mode: str = "+cbm"):
     """Wire FastReseg h5ad + boundaries into raw Xenium sdata → export cells/boundaries."""
     import scanpy as sc
     import geopandas as gpd
@@ -401,9 +422,13 @@ def main():
         print(f"[ERROR] Source not found: {source_dir}")
         sys.exit(1)
 
+    label_source = cfg["data"].get("label_source", "xenium_clusters")
+
     # ── Reference profiles ──
+    # Reference profiles are named by reference cell type, so they only fit model labels.
+    # Without them FastReseg estimates profiles from the data.
     ref_profiles_path = ""
-    if args.reference_path:
+    if args.reference_path and label_source == "model":
         cache_dir = Path(args.reference_path).parent / "reference_cache"
         try:
             ref_profiles_path = str(prepare_fastreseg_reference(
@@ -414,7 +439,7 @@ def main():
 
     # ── Stage 1: Export inputs ──
     try:
-        export_inputs(source_dir, sample_dir, inputs_dir)
+        export_inputs(source_dir, sample_dir, inputs_dir, label_source)
     except Exception as e:
         print(f"[ERROR] Stage 1 failed: {e}")
         sys.exit(1)

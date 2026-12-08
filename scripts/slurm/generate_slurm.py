@@ -27,10 +27,37 @@ METHOD_SCRIPTS = {
     "bidcell":       "scripts/python/run_bidcell.py",
     "fastreseg":     "scripts/python/run_fastreseg.py",
     "stardist":      "scripts/python/run_stardist.py",
+    "mesmer":        "scripts/python/run_mesmer.py",
     "comseg":        "scripts/python/run_comseg.py",
+    "segger":        "scripts/python/run_segger.py",
+    "bering":        "scripts/python/run_bering.py",
+    "cellpose_rna":     "scripts/python/run_cellpose.py",
+    "cellpose_nuclear": "scripts/python/run_cellpose.py",
+    "stardist_nuclear": "scripts/python/run_stardist.py",
+    "mesmer_nuclear":   "scripts/python/run_mesmer.py",
     "xenium_export": "scripts/python/run_xenium_export.py",
     "cellspa_qc":    "scripts/python/run_qc.py",
     "classifier":    "scripts/python/run_rough_annotation_classifer.py",
+}
+
+
+# Config entries that share a script and have to be told which one they are
+VARIANTS = ("cellpose_rna", "cellpose_nuclear", "stardist_nuclear", "mesmer_nuclear")
+
+# Methods that run as a chain of jobs: (stage, SLURM settings that replace the method's)
+COMSEG_TASKS = 200   # array size; each task takes every 200th patch, so any patch count works
+STAGES = {
+    "bidcell": [
+        ("train",   {"gpu": True,  "mem": "700G", "time": "2-00:00:00"}),
+        ("predict", {"gpu": False, "mem": "400G", "time": "2-00:00:00"}),
+        ("post",    {"gpu": False, "mem": "200G", "time": "0-12:00:00"}),
+    ],
+    "comseg": [
+        ("prepare", {"mem": "100G", "time": "0-06:00:00"}),
+        ("patch",   {"mem": "32G", "cpus_per_task": 2, "time": "7-00:00:00",
+                     "array": f"0-{COMSEG_TASKS - 1}%20"}),
+        ("merge",   {"mem": "100G", "time": "0-12:00:00"}),
+    ],
 }
 
 
@@ -47,6 +74,11 @@ def _sbatch_directives(job_name, log_dir, slurm, site, defaults, include_email=T
         f"#SBATCH --cpus-per-task={slurm.get('cpus_per_task', defaults['cpus_per_task'])}",
         f"#SBATCH --mem={slurm.get('mem', defaults['mem'])}",
     ]
+
+    if slurm.get("array"):
+        lines[2] = f"#SBATCH --output={log_dir}/%x_%A_%a.out"
+        lines[3] = f"#SBATCH --error={log_dir}/%x_%A_%a.err"
+        lines.append(f"#SBATCH --array={slurm['array']}")
 
     gpu = slurm.get("gpu", False)
     if gpu and site["gpu_gres"]:
@@ -98,10 +130,13 @@ def generate_slurm_script(
     method: str,
     sample: SampleInfo,
     config_path: str,
+    stage: str = None,
 ) -> str:
-    """Generate SLURM script content for one sample × one method."""
+    """Generate SLURM script content for one sample × one method (× stage)."""
     method_cfg = get_method_config(cfg, method)
     slurm = method_cfg["slurm"]
+    if stage:
+        slurm = {**slurm, **dict(STAGES[method])[stage]}
     container = get_container_path(cfg)
     output_base = get_output_base_override(cfg)
 
@@ -114,7 +149,7 @@ def generate_slurm_script(
     # Logs go inside the pipeline directory (always writable)
     log_dir = sample.log_dir_in_pipeline(pipeline_root)
 
-    job_name = f"seg_{method}_{sample.sample_id}"
+    job_name = f"seg_{method}{'_' + stage if stage else ''}_{sample.sample_id}"
     python_script = METHOD_SCRIPTS.get(method)
     if not python_script:
         raise ValueError(f"No script registered for: {method}")
@@ -160,13 +195,18 @@ def generate_slurm_script(
         if ref_path_data:
             bind_paths.add(str(Path(ref_path_data).parent))
 
-    if method == "stardist":
+    if method.startswith("stardist"):
         seg_models_path = cfg.get("data", {}).get("seg_models_path", "")
         if seg_models_path:
             bind_paths.add(str(Path(seg_models_path).resolve()))
 
+    if output_base:
+        bind_paths.add(output_base)                   # qc/, nuclear results, other methods
+
     # Build the Python command with per-sample args
     python_bin = f"{site['python_bin']} -u"
+    if method.startswith("cellpose") and site.get("cellpose_ld_preload"):
+        python_bin = f"env LD_PRELOAD={site['cellpose_ld_preload']} {python_bin}"
 
     if method == "cellspa_qc":
         ref_path_qc = cfg.get("data", {}).get("reference_path", "")
@@ -185,6 +225,7 @@ def generate_slurm_script(
             source_dir = sample.output_dir("xenium_export", output_base)
         else:
             source_dir = sample.output_dir(source_method, output_base)
+        bind_paths.add(str(source_dir))
         ref_path_data = cfg.get("data", {}).get("reference_path", "")
         ref_col_data  = cfg.get("data", {}).get("reference_celltype_col", "cell_type")
         ref_args = (f" --reference-path {ref_path_data} --reference-celltype-col {ref_col_data}"
@@ -220,6 +261,13 @@ def generate_slurm_script(
             f"--sample-id {sample.sample_id}"
         )
 
+    if method in VARIANTS:
+        py_args += f" --method {method}"
+    if stage:
+        py_args += f" --stage {stage}"
+    if stage == "patch":
+        py_args += f" --task $SLURM_ARRAY_TASK_ID --ntasks {COMSEG_TASKS}"
+
     lines += _container_block(site, container, py_args,
                               gpu=slurm.get("gpu", False), extra_binds=bind_paths)
 
@@ -230,6 +278,8 @@ def generate_classifier_script(
     cfg: dict,
     config_path: str,
     sample_ids: list = None,
+    methods: list = None,
+    retrain: bool = None,
 ) -> str:
     """Generate ONE SLURM script that trains the classifier once on the reference
     and predicts on every *_reseg/**/*.h5ad found under data_dir — covering all
@@ -257,7 +307,7 @@ def generate_classifier_script(
     log_dir = Path(pipeline_root) / "logs" / "classifier"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    job_name = "seg_classify_all"
+    job_name = "seg_classify_" + ("_".join(methods) if methods else "all")
     python_script = METHOD_SCRIPTS["classifier"]
 
     lines = _sbatch_directives(
@@ -278,7 +328,10 @@ def generate_classifier_script(
     python_bin = f"{site['python_bin']} -u"
     celltype_col = cfg.get("data", {}).get("reference_celltype_col", "") or method_cfg["params"].get("reference_celltype_col", "cell_type")
     gpu_flag     = " --gpu"      if slurm.get("gpu", False)                       else ""
-    retrain_flag = " --retrain"  if method_cfg["params"].get("retrain", False)     else ""
+    if retrain is None:
+        retrain = method_cfg["params"].get("retrain", False)
+    retrain_flag = " --retrain" if retrain else ""
+    methods_flag = (" --methods " + " ".join(methods)) if methods else ""
     no_rank_flag    = " --no-rank"  if not method_cfg["params"].get("use_rank", True) else ""
     sample_ids_flag = (" --sample-ids " + " ".join(sample_ids)) if sample_ids else ""
 
@@ -291,6 +344,7 @@ def generate_classifier_script(
         f"{retrain_flag}"
         f"{no_rank_flag}"
         f"{sample_ids_flag}"
+        f"{methods_flag}"
     )
 
     lines += [

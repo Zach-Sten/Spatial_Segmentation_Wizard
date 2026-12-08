@@ -179,7 +179,7 @@ def main():
     args = runner_parser("Run StarDist segmentation (single sample)").parse_args()
 
     cfg = load_config(args.config)
-    method_cfg = get_method_config(cfg, "stardist")
+    method_cfg = get_method_config(cfg, args.method or "stardist")
     params = method_cfg["params"]
     platform = cfg["data"]["platform"]
 

@@ -444,6 +444,8 @@ def main():
     parser.add_argument("--sample-ids",   nargs="+", default=None,
                         help="Restrict discovery to these sample IDs (space-separated). "
                              "If omitted, all *_reseg h5ads under data-dir are used.")
+    parser.add_argument("--methods",      nargs="+", default=None,
+                        help="Restrict discovery to these methods (e.g. xenium_export)")
     args = parser.parse_args()
     args.use_rank = not args.no_rank
     args.celltype_col = args.celltype_col.strip("'\"")
@@ -459,6 +461,8 @@ def main():
         if not reseg_dir.is_dir():
             continue
         method = reseg_dir.name.replace("_reseg", "")
+        if args.methods and method not in args.methods:
+            continue
         for sample_dir in sorted(reseg_dir.iterdir()):
             if not sample_dir.is_dir():
                 continue

@@ -27,7 +27,7 @@ from utils.config_loader import load_config, get_method_config
 from utils.data_io import (
     runner_parser,
     configure_threads, configure_dask, load_platform_data,
-    prepare_patches, aggregate_and_save, save_run_metadata, timed,
+    prepare_patches, aggregate_and_save, save_run_metadata, timed, prior_key,
 )
 
 
@@ -194,6 +194,9 @@ def main():
     patch_correction    = params.get("patch_error_correction", False)
     patch_correction_max  = params.get("patch_correction_max", 1500)
     patch_correction_step = params.get("patch_correction_step", 100)
+
+    if params.get("prior_shapes_key"):
+        params["prior_shapes_key"] = prior_key(sdata, cfg, output_dir, params["prior_shapes_key"])
 
     # Image patches only need to be prepared once — Baysor doesn't use them
     prepare_patches(

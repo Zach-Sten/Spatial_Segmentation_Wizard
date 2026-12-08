@@ -18,14 +18,59 @@ from utils.data_io import (
     runner_parser,
     configure_threads, configure_dask, load_platform_data,
     aggregate_and_save, save_run_metadata, timed,
+    inspect_morphology, read_transcripts, PIXEL_UM, CONTROL_PREFIXES,
 )
+
+
+def rna_image(sdata, sample_dir):
+    """Two-channel image for whole-cell Cellpose: DAPI + the 18S stain, or, without that
+    stain, a channel drawn from transcript density. Returns (image key, channel names)."""
+    import numpy as np
+    from spatialdata.models import Image2DModel, get_channel_names
+    from spatialdata.transformations import get_transformation
+
+    image = sdata.images["morphology_focus"]
+    names = [str(n) for n in get_channel_names(image)]
+    dapi = next(n for n in names if "dapi" in n.lower())
+    stain = next((n for n in names if "18s" in n.lower()), None)
+    if stain:
+        print(f"[INFO] Cellpose RNA channels: {dapi} + {stain} stain")
+        return "morphology_focus", [dapi, stain]
+
+    array = next(iter(image["scale0"].values())) if hasattr(image, "children") else image
+    nuclear = array.sel(c=dapi).values
+    # proteomics-kit runs keep 18S in its own file, which is not part of morphology_focus
+    own_file = next((f for _, n, f in inspect_morphology(sample_dir)["channels"] if "18s" in n.lower()), None)
+    if own_file:
+        import tifffile
+        second, label = tifffile.imread(own_file, key=0), "18S"
+    else:
+        from scipy.ndimage import gaussian_filter
+        tx = read_transcripts(sample_dir)
+        tx = tx[(tx.qv >= 20) & ~tx.feature_name.str.startswith(CONTROL_PREFIXES)]
+        h, w = nuclear.shape
+        counts = np.zeros((h, w), "float32")
+        ix = (tx.x_location.values / PIXEL_UM).astype(int)
+        iy = (tx.y_location.values / PIXEL_UM).astype(int)
+        inside = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+        np.add.at(counts, (iy[inside], ix[inside]), 1)
+        smooth = gaussian_filter(counts, sigma=7)                       # 1.5 um
+        sample = smooth[::4, ::4]
+        top = np.percentile(sample[sample > sample.max() * 1e-3], 99.5)
+        second, label = (np.clip(smooth / top, 0, 1) * 65535).astype(nuclear.dtype), "transcripts"
+    print(f"[INFO] Cellpose RNA channels: {dapi} + {label}")
+    sdata.images["cellpose_rna_image"] = Image2DModel.parse(
+        np.stack([nuclear, second]), dims=("c", "y", "x"), c_coords=[dapi, label],
+        chunks=(1, 2048, 2048), transformations=get_transformation(image, get_all=True))
+    return "cellpose_rna_image", [dapi, label]
 
 
 def main():
     args = runner_parser("Run Cellpose segmentation (single sample)").parse_args()
 
     cfg = load_config(args.config)
-    method_cfg = get_method_config(cfg, "cellpose")
+    method = args.method or "cellpose"
+    method_cfg = get_method_config(cfg, method)
     params = method_cfg["params"]
     platform = cfg["data"]["platform"]
 
@@ -50,14 +95,16 @@ def main():
     sdata = load_platform_data(platform, args.sample_dir)
 
     import sopa
-    sopa.segmentation.tissue(sdata)
+    image_key, channels = "morphology_focus", params.get("channels", ["DAPI"])
+    if method == "cellpose_rna":
+        image_key, channels = rna_image(sdata, args.sample_dir)
+    sopa.segmentation.tissue(sdata, image_key="morphology_focus")
     sopa.make_image_patches(
         sdata,
+        image_key=image_key,
         patch_width=params.get("patch_width", 1200),
         patch_overlap=params.get("patch_overlap", 50),
     )
-    sopa.settings.parallelization_backend = "dask"
-
     # GPU check
     use_gpu = params.get("gpu", True)
     if use_gpu:
@@ -71,11 +118,16 @@ def main():
         except ImportError:
             use_gpu = False
 
+    # Dask workers would each load the model onto the same GPU (out of memory on a
+    # 10 GB slice), so patches run one at a time on GPU and in parallel on CPU.
+    sopa.settings.parallelization_backend = None if use_gpu else "dask"
+
     @timed("Cellpose segmentation")
     def _run():
         sopa.segmentation.cellpose(
             sdata,
-            channels=params.get("channels", ["DAPI"]),
+            channels=channels,
+            image_key=image_key,
             diameter=params.get("diameter", 35),
             gpu=use_gpu,
         )

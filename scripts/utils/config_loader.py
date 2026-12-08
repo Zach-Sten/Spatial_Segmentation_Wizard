@@ -17,22 +17,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 
-# ============================================================================
-# What can actually run
-# ============================================================================
-#
-# Scaffolding exists for these, but they are not validated end to end. They are
-# shown in the wizard as "(coming soon)" and cannot be selected or enabled: a
-# half-working method that silently writes plausible output is far worse than
-# one that isn't offered.
-#
-# To promote a method: delete it from this set, confirm it has an entry in
-# METHOD_SCRIPTS (scripts/slurm/generate_slurm.py), and give it defaults in the
-# wizard's METHOD_DEFAULTS.
-COMING_SOON = {"bidcell", "bering", "segger", "mesmer"}
-
-# Platforms the loader can actually read. Same rule as methods — the wizard
-# offers the rest as "(coming soon)" rather than letting a run fail at load time.
+# Platforms the loader can actually read.
 SUPPORTED_PLATFORMS = {"xenium"}
 COMING_SOON_PLATFORMS = ["cosmx", "merscope", "stereoseq"]
 
@@ -57,9 +42,11 @@ class SampleInfo:
         Default: {slide_dir}/{method}_reseg/{sample_id}/
         Override: {output_base_override}/{slide_name}/{method}_reseg/{sample_id}/
         """
-        if output_base_override:
-            return Path(output_base_override) / self.slide_name / f"{method}_reseg" / self.sample_id
-        return self.slide_dir / f"{method}_reseg" / self.sample_id
+        # Nuclear runs are starting points, not results: without the _reseg suffix
+        # the classifier and QC leave them alone.
+        folder = method if method.endswith("_nuclear") else f"{method}_reseg"
+        base = Path(output_base_override) / self.slide_name if output_base_override else self.slide_dir
+        return base / folder / self.sample_id
 
     def log_dir_in_pipeline(self, pipeline_root: str) -> Path:
         """Logs inside the pipeline directory (always writable)."""
@@ -85,6 +72,7 @@ SITE_DEFAULTS = {
     "gpu_partition": "common",
     "gpu_account":   "common",
     "extra_binds":   [],
+    "cellpose_ld_preload": "/opt/miniforge3/envs/spatial_segmentation_env/lib/libgcc_s.so.1",
     "ulimit_nofile": 65536,
 }
 
@@ -264,7 +252,7 @@ def discover_samples(cfg: dict) -> List[SampleInfo]:
             raise FileNotFoundError(f"Slide dir not found: {slide_dir}")
 
         # Directories to skip — output/cache dirs are never raw samples
-        _skip_suffixes = ("_reseg",)
+        _skip_suffixes = ("_reseg", "_nuclear")
         _skip_names    = {"qc", "logs"}
         _skip_prefixes = ("classifier_cache", "cellspa_qc")
 
@@ -380,19 +368,8 @@ def check_container_exists(cfg: dict):
 
 
 def list_enabled_methods(cfg: dict) -> list:
-    """Return enabled methods, minus any that aren't runnable yet.
-
-    Filtering here rather than in the wizard means a hand-edited config cannot
-    slip a coming-soon method past the interactive menu.
-    """
-    enabled = [
-        name for name, mcfg in cfg.get("methods", {}).items()
-        if mcfg.get("enabled", True)
-    ]
-    blocked = [m for m in enabled if m in COMING_SOON]
-    if blocked:
-        print(f"[WARN] Not yet available, skipping: {', '.join(sorted(blocked))}")
-    return [m for m in enabled if m not in COMING_SOON]
+    """Return the enabled methods."""
+    return [name for name, mcfg in cfg.get("methods", {}).items() if mcfg.get("enabled", True)]
 
 
 def is_slide_mode(cfg: dict) -> bool:

@@ -17,7 +17,7 @@ from utils.config_loader import load_config, get_method_config
 from utils.data_io import (
     runner_parser,
     configure_threads, load_platform_data, prepare_patches,
-    aggregate_and_save, replace_proseg_counts, save_run_metadata, timed,
+    aggregate_and_save, replace_proseg_counts, save_run_metadata, timed, prior_key,
 )
 
 
@@ -50,7 +50,7 @@ def main():
         image_patch_width=params.get("patch_width", 1200),
         image_patch_overlap=params.get("patch_overlap", 10),
         transcript_patch_width=None,
-        prior_shapes_key="cell_boundaries",
+        prior_shapes_key=prior_key(sdata, cfg, output_dir),
     )
 
     # ── Run ProSeg ──

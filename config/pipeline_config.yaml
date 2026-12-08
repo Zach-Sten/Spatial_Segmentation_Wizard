@@ -30,6 +30,10 @@ data:
   # Reference scRNA-seq dataset — used by classifier, BIDCell, and FastReseg
   reference_path: ""              # Path to labeled reference .h5ad
   reference_celltype_col: "cell_type"
+  # Labels FastReseg uses for the 10x cells:
+  #   model           = classifier annotations (needs reference_path)
+  #   xenium_clusters = 10x graph-based clusters from the Xenium analysis folder
+  label_source: "model"
 
   # --- Mode 1: Full experiment (all slides, all samples) ---
   experiment_dir: "/path/to/Xenium_dysplasia/data/raw"

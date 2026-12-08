@@ -46,6 +46,10 @@ preamble: []
 # verify with:  singularity exec your.sif <path> -c "import sopa"
 python_bin: "/opt/miniforge3/envs/spatial_segmentation_env/bin/python"
 
+# Library preloaded for Cellpose only. The shipped container's OpenCV needs a newer
+# libgcc than its system copy; conda's copy works. Set to "" once the image is fixed.
+cellpose_ld_preload: "/opt/miniforge3/envs/spatial_segmentation_env/lib/libgcc_s.so.1"
+
 # ── GPU ──
 # Value passed to `#SBATCH --gres=`. This is highly site-specific: MIG slices
 # ("gpu:1g.10gb:1"), typed GPUs ("gpu:a100:1"), or plain counts ("gpu:1").

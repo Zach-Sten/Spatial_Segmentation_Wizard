@@ -1,9 +1,13 @@
 """
 run_bidcell.py — BIDCell deep learning segmentation for a single sample.
 
-Called by the generated SLURM script with sample-specific paths:
-    python run_bidcell.py --config CONFIG --sample-dir /path/to/output-XETG... \
-                          --output-dir /path/to/bidcell_reseg/XETG... --sample-id XETG...
+The wizard submits three jobs:
+    --stage train    (GPU)  prepare maps and train
+    --stage predict  (CPU)  prediction does not fit a 10 GB GPU slice
+    --stage post     (CPU)  cleanup in a fresh process (its workers hang if it runs
+                            right after prediction), then h5ad + outlines
+
+Starts from the 10x nuclei, or the nuclear segmentation named by data.nuclei.
 """
 
 import os
@@ -16,7 +20,14 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from utils.config_loader import load_config, get_method_config
-from utils.data_io import runner_parser, configure_threads, save_run_metadata, timed
+from utils.data_io import (
+    runner_parser, configure_threads, save_run_metadata, save_assignment,
+    load_nuclei, read_transcripts, inspect_morphology, PIXEL_UM,
+)
+
+# transcripts BIDCell drops before building maps (its xenium template list)
+CONTROL_PREFIXES = ("NegControlProbe_", "antisense_", "NegControlCodeword_", "BLANK_", "Blank-", "NegPrb",
+                    "UnassignedCodeword_", "DeprecatedCodeword_")
 
 
 def get_panel_genes(sample_dir: Path):
@@ -50,15 +61,16 @@ def prepare_bidcell_reference(
 ):
     """Generate fp_ref, fp_pos_markers, fp_neg_markers CSVs for BIDCell.
 
-    - fp_ref: genes × cell_types mean expression matrix (only panel genes)
-    - fp_pos_markers: top-10th-percentile expressed genes per cell type (one column per type)
-    - fp_neg_markers: bottom-10th-percentile expressed genes per cell type
+    BIDCell wants cell types as ROWS:
+    - fp_ref: mean expression per type, then columns ct_idx, cell_type, atlas
+    - fp_pos_markers / fp_neg_markers: 0/1 matrix, cell types x genes
+    Every panel gene must be a column; genes the reference lacks are zero
+    and are never used as markers.
 
     Files are cached so subsequent runs reuse them without recomputation.
     Returns (ref_csv, pos_csv, neg_csv) paths.
     """
     import scanpy as sc
-    from scipy import sparse
 
     ref_csv = cache_dir / "sc_ref.csv"
     pos_csv = cache_dir / "sc_markers_pos.csv"
@@ -77,168 +89,259 @@ def prepare_bidcell_reference(
             f"Available: {list(ref.obs.columns)}"
         )
 
-    # Subset to spatial panel genes only
-    if panel_genes:
-        common = [g for g in ref.var_names if g in panel_genes]
-        if not common:
-            raise ValueError("No overlap between reference genes and spatial panel genes.")
-        ref = ref[:, common].copy()
-        print(f"[INFO] Reference subset to {len(common)} panel genes")
+    genes = sorted(g for g in (panel_genes or ref.var_names) if not g.startswith(CONTROL_PREFIXES))
+    common = [g for g in genes if g in ref.var_names]
+    if not common:
+        raise ValueError("No overlap between reference genes and spatial panel genes.")
+    print(f"[INFO] Panel genes found in reference: {len(common)} / {len(genes)}")
 
-    X = ref.X.toarray() if sparse.issparse(ref.X) else np.array(ref.X)
+    X = ref[:, common].X
     cell_types = ref.obs[celltype_col].astype(str)
     sorted_types = sorted(cell_types.unique())
+    means = pd.DataFrame(
+        [np.asarray(X[(cell_types == ct).values].mean(axis=0)).ravel() for ct in sorted_types],
+        index=sorted_types, columns=common,
+    )
 
-    # Mean expression per cell type → fp_ref
-    means = {}
-    for ct in sorted_types:
-        mask = (cell_types == ct).values
-        means[ct] = X[mask].mean(axis=0)
+    pos = means.ge(means.quantile(0.9, axis=1), axis=0) & (means > 0)
+    neg = means.le(means.quantile(0.1, axis=1), axis=0)
 
-    ref_df = pd.DataFrame(means, index=ref.var_names)
+    ref_df = means.reindex(columns=genes, fill_value=0.0)
+    ref_df["ct_idx"] = range(len(sorted_types))
+    ref_df["cell_type"] = sorted_types
+    ref_df["atlas"] = "reference"
+
     cache_dir.mkdir(parents=True, exist_ok=True)
-    ref_df.to_csv(ref_csv)
-    print(f"[INFO] Saved fp_ref: {ref_csv}  ({ref_df.shape[0]} genes × {ref_df.shape[1]} cell types)")
-
-    # Percentile-based pos/neg markers per cell type → fp_pos_markers, fp_neg_markers
-    pos_markers = {}
-    neg_markers = {}
-    for ct, mean_expr in means.items():
-        expressed = mean_expr[mean_expr > 0]
-        if len(expressed) > 0:
-            pos_cut = np.percentile(expressed, 90)
-            pos_markers[ct] = ref.var_names[mean_expr >= pos_cut].tolist()
-        else:
-            pos_markers[ct] = []
-        neg_cut = np.percentile(mean_expr, 10)
-        neg_markers[ct] = ref.var_names[mean_expr <= neg_cut].tolist()
-
-    # Pad to equal length with NaN so pandas writes a rectangular CSV
-    pos_df = pd.DataFrame({ct: pd.Series(genes) for ct, genes in pos_markers.items()})
-    neg_df = pd.DataFrame({ct: pd.Series(genes) for ct, genes in neg_markers.items()})
-    pos_df.to_csv(pos_csv, index=False)
-    neg_df.to_csv(neg_csv, index=False)
-    print(f"[INFO] Saved fp_pos_markers: {pos_csv}")
-    print(f"[INFO] Saved fp_neg_markers: {neg_csv}")
+    ref_df.reset_index(drop=True).to_csv(ref_csv)
+    pos.reindex(columns=genes, fill_value=False).astype(int).to_csv(pos_csv)
+    neg.reindex(columns=genes, fill_value=False).astype(int).to_csv(neg_csv)
+    print(f"[INFO] Saved BIDCell reference ({len(sorted_types)} cell types) to {cache_dir}")
 
     return ref_csv, pos_csv, neg_csv
 
 
+def use_nuclei(source: str, sample_dir: Path, output_dir: Path):
+    """Give BIDCell our nuclei instead of letting it detect them with Cellpose."""
+    import importlib
+    import tifffile
+    from skimage.draw import polygon
+
+    def outlines_um():
+        if source == "xenium":
+            bd = pd.read_parquet(sample_dir / "nucleus_boundaries.parquet")
+            for _, v in bd.groupby("cell_id", sort=False):
+                yield v["vertex_x"].values, v["vertex_y"].values
+        else:
+            for g in load_nuclei(source, output_dir).geometry:
+                p = g if g.geom_type == "Polygon" else max(g.geoms, key=lambda q: q.area)
+                x, y = p.exterior.xy
+                yield np.asarray(x) * PIXEL_UM, np.asarray(y) * PIXEL_UM
+
+    def write_nuclei(config):
+        with tifffile.TiffFile(config.files.fp_dapi, is_ome=False) as tf:
+            h, w = tf.pages[0].shape[-2:]
+        um = config.affine.target_pix_um
+        # BIDCell requires this to be at least as large as its transcript map (max coordinate + 1)
+        shape = (int(np.ceil(h * PIXEL_UM / um)) + 2, int(np.ceil(w * PIXEL_UM / um)) + 2)
+        nuclei = np.zeros(shape, dtype=np.uint32)
+        label = 0
+        for label, (x, y) in enumerate(outlines_um(), start=1):
+            rr, cc = polygon(y / um, x / um, shape)
+            nuclei[rr, cc] = label
+        tifffile.imwrite(os.path.join(config.files.data_dir, config.files.fp_nuclei),
+                         nuclei, photometric="minisblack")
+        print(f"[INFO] Wrote {label} nuclei as the BIDCell starting point")
+
+    importlib.import_module("bidcell.BIDCellModel").segment_nuclei = write_nuclei
+
+
+def write_config(cfg, params, args, sample_dir: Path, output_dir: Path) -> Path:
+    """BIDCell's own YAML, pointed at this sample and the reference."""
+    import shutil
+    import yaml
+    from bidcell import BIDCellModel
+
+    if not args.reference_path:
+        raise SystemExit("[ERROR] BIDCell needs a reference h5ad (data.reference_path)")
+    ref_csv, pos_csv, neg_csv = prepare_bidcell_reference(
+        args.reference_path, args.reference_celltype_col, get_panel_genes(sample_dir),
+        output_dir / "reference_cache")
+
+    template = params.get("config_template", cfg["data"]["platform"])
+    path = output_dir / "bidcell_config.yaml"
+    os.chdir(output_dir)   # the template is written into the working directory
+    BIDCellModel.get_example_config(template)
+    shutil.move(f"{template}_example_config.yaml", path)
+    bc = yaml.safe_load(path.read_text())
+
+    files = bc.setdefault("files", {})
+    files["data_dir"] = str(output_dir)   # raw data stays untouched
+    mip = sample_dir / "morphology_mip.ome.tif"
+    dapi = inspect_morphology(sample_dir)["dapi"]   # proteomics kit: one file per channel
+    files["fp_dapi"] = str(mip if mip.exists() else
+                           dapi or sample_dir / "morphology_focus" / "morphology_focus_0000.ome.tif")
+    csv = sample_dir / "transcripts.csv.gz"
+    if not csv.exists():   # newer Xenium runs ship parquet only
+        csv = output_dir / "transcripts.csv.gz"
+        tx = pd.read_parquet(sample_dir / "transcripts.parquet")
+        for c in ("feature_name", "cell_id"):
+            tx[c] = tx[c].map(lambda v: v.decode() if isinstance(v, bytes) else v)
+        tx.to_csv(csv, index=False)
+    files["fp_transcripts"] = str(csv)
+    files["fp_ref"], files["fp_pos_markers"], files["fp_neg_markers"] = map(str, (ref_csv, pos_csv, neg_csv))
+
+    bc["cpus"] = int(os.environ.get("SLURM_CPUS_PER_TASK", 8))
+    bc.setdefault("transcripts", {})["transcripts_to_filter"] = list(CONTROL_PREFIXES)
+    # the template lists breast cell types; keep only names present in this reference
+    types = set(pd.read_csv(ref_csv, usecols=["cell_type"])["cell_type"])
+    model = bc.setdefault("model_params", {})
+    model["elongated"] = [t for t in model.get("elongated", []) if t in types]
+    path.write_text(yaml.dump(bc, default_flow_style=False))
+    return path
+
+
+def checkpoints(output_dir: Path):
+    """[(epoch, step), ...] saved so far, oldest first."""
+    import re
+    found = (re.match(r"epoch_(\d+)_step_(\d+)$", f.stem) for f in output_dir.glob("model_outputs/*/**/*.pth"))
+    return sorted((int(m[1]), int(m[2])) for m in found if m)
+
+
+def train(config_path: Path, output_dir: Path, target_steps: int):
+    """Preprocess and train for about target_steps.
+
+    BIDCell saves a checkpoint at step 0 of every epoch (an epoch is shorter than
+    its default save interval), so train whole epochs and predict from the last.
+    """
+    import yaml
+    from bidcell import BIDCellModel
+
+    model = BIDCellModel(str(config_path))
+    model.preprocess()
+
+    data_dir = Path(model.config.files.data_dir)
+    patch_dirs = data_dir.glob("**/" + Path(model.config.files.dir_patches).name + "*")
+    n_patches = max((len(list(d.iterdir())) for d in patch_dirs if d.is_dir()), default=0)
+    if not n_patches:
+        raise RuntimeError(f"BIDCell made no training patches under {data_dir}")
+    last_epoch = int(np.ceil(target_steps / n_patches)) + 1
+
+    cfg = yaml.safe_load(config_path.read_text())
+    # The model has one input channel per reference gene, while the expression maps
+    # have one per gene seen in the transcripts. Give both the same genes, same order.
+    genes = (data_dir / model.config.files.fp_gene_names).read_text().splitlines()
+    for key in ("fp_ref", "fp_pos_markers", "fp_neg_markers"):
+        src = Path(cfg["files"][key])
+        df = pd.read_csv(src, index_col=0)
+        meta = [c for c in ("ct_idx", "cell_type", "atlas") if c in df.columns]
+        out = data_dir / f"aligned_{src.name.removeprefix('aligned_')}"
+        df.reindex(columns=genes + meta, fill_value=0).to_csv(out)
+        cfg["files"][key] = str(out)
+
+    # BIDCell saves every min(model_freq, test_step) steps, so test_step must be nonzero here
+    never = 10**9
+    cfg.setdefault("training_params", {}).update(
+        total_epochs=last_epoch, total_steps=last_epoch * n_patches, model_freq=never)
+    cfg.setdefault("testing_params", {}).update(test_epoch=last_epoch, test_step=never)
+    config_path.write_text(yaml.safe_dump(cfg))
+    print(f"[INFO] {len(genes)} genes; {n_patches} patches per epoch; training {last_epoch} epochs")
+    try:
+        BIDCellModel(str(config_path)).train()
+    except RuntimeError as e:   # large samples can run out of GPU memory part-way
+        if not checkpoints(output_dir):
+            raise
+        print(f"[WARN] Training stopped early ({e}); using the last saved checkpoint")
+
+
+def predict(config_path: Path, output_dir: Path):
+    """Prediction + stitching of the shifted grids, from the last checkpoint, on CPU."""
+    import torch
+    import yaml
+    from bidcell.config import load_config as load_bidcell_config
+    from bidcell.model.predict import fill_grid, predict as run_predict
+
+    saved = checkpoints(output_dir)
+    if not saved:
+        raise RuntimeError("No BIDCell checkpoint: did the train stage run?")
+    epoch, step = saved[-1]
+    cfg = yaml.safe_load(config_path.read_text())
+    cfg["testing_params"].update(test_epoch=epoch, test_step=step)
+    config_path.write_text(yaml.safe_dump(cfg))
+
+    load = torch.load
+    torch.load = lambda *a, **k: load(*a, **{**k, "map_location": "cpu"})   # saved on GPU
+    config = load_bidcell_config(str(config_path))
+    out = Path(run_predict(config))
+    fill_grid(config, out.parent.name)
+
+
+def post(config_path: Path, sample_dir: Path, output_dir: Path, sample_id: str):
+    """Cleanup of the predicted mask, then the count table and outlines."""
+    import cv2
+    import shapely
+    import tifffile
+    from skimage.measure import find_contours, regionprops
+    from bidcell.config import load_config as load_bidcell_config
+    from bidcell.model.postprocess_predictions import postprocess_predictions
+
+    cv2.setNumThreads(0)
+    config = load_bidcell_config(str(config_path))
+    name = "epoch_%d_step_%d" % (config.testing_params.test_epoch, config.testing_params.test_step)
+    pred = max(output_dir.glob(f"model_outputs/*/test_output/{name}.tif"), key=os.path.getmtime)
+    postprocess_predictions(config, pred.parent.parent.name)
+
+    mask = tifffile.imread(pred.with_name(name + "_connected.tif"))   # 1 um/px, transcript origin
+    polys = {}
+    for p in regionprops(mask):
+        c = find_contours(np.pad(p.image, 1).astype(float), 0.5)[0]
+        if len(c) > 3:
+            polys[str(p.label)] = shapely.make_valid(
+                shapely.Polygon(np.c_[c[:, 1] - 1 + p.bbox[1], c[:, 0] - 1 + p.bbox[0]]))
+    tx = read_transcripts(sample_dir)
+    tx = tx[tx.qv >= 20]
+    ix = np.clip(tx.x_location.values.round().astype(int), 0, mask.shape[1] - 1)
+    iy = np.clip(tx.y_location.values.round().astype(int), 0, mask.shape[0] - 1)
+    label = mask[iy, ix]
+    keep = label > 0
+    save_assignment(output_dir, sample_id, sample_dir, label[keep], tx.x_location.values[keep],
+                    tx.y_location.values[keep], tx.feature_name.values[keep], polys)
+
+
 def main():
     parser = runner_parser("Run BIDCell segmentation (single sample)")
-    parser.add_argument("--bidcell-config", default=None,
-                        help="Pre-existing BIDCell YAML config (skips generation)")
-    parser.add_argument("--reference-path", default=None,
-                        help="Path to reference h5ad for generating BIDCell reference files")
-    parser.add_argument("--reference-celltype-col", default="cell_type",
-                        help="Column in reference .obs with cell type labels")
+    parser.add_argument("--stage", required=True, choices=["train", "predict", "post"])
+    parser.add_argument("--reference-path", default=None)
+    parser.add_argument("--reference-celltype-col", default="cell_type")
     args = parser.parse_args()
+    if args.stage != "train":   # before anything imports torch or numpy-backed libraries
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
     cfg = load_config(args.config)
     method_cfg = get_method_config(cfg, "bidcell")
     params = method_cfg["params"]
-    platform = cfg["data"]["platform"]
-
-    output_dir = Path(args.output_dir)
+    sample_dir = Path(args.sample_dir).resolve()
+    output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    configure_threads()
+    configure_threads(1 if args.stage == "post" else None)
     t_start = time.time()
+    config_path = output_dir / "bidcell_config.yaml"
 
-    print("=" * 60)
-    print(f"  BIDCell — {args.sample_id}")
-    print(f"  Input:  {args.sample_dir}")
-    print(f"  Output: {output_dir}")
-    print("=" * 60)
-
-    # GPU check
-    try:
-        import torch
-        if torch.cuda.is_available():
-            print(f"[INFO] GPU: {torch.cuda.get_device_name(0)}")
-        else:
-            print("[WARN] No GPU — BIDCell training will be very slow")
-    except ImportError:
-        print("[ERROR] PyTorch not available")
-        sys.exit(1)
-
-    # Get or generate BIDCell config
-    import yaml as _yaml
-    from bidcell import BIDCellModel
-
-    sample_dir = Path(args.sample_dir)
-
-    # ── Generate reference files if not yet cached ──
-    ref_csv = pos_csv = neg_csv = None
-    if args.reference_path:
-        cache_dir = Path(args.reference_path).parent / "reference_cache"
-        try:
-            panel_genes = get_panel_genes(sample_dir)
-            ref_csv, pos_csv, neg_csv = prepare_bidcell_reference(
-                args.reference_path, args.reference_celltype_col, panel_genes, cache_dir
-            )
-        except Exception as e:
-            print(f"[WARN] Could not prepare BIDCell reference files: {e}")
-
-    if args.bidcell_config:
-        bidcell_config = Path(args.bidcell_config)
+    if args.stage == "train":
+        import shutil
+        shutil.rmtree(output_dir / "model_outputs", ignore_errors=True)   # no stale checkpoints
+        config_path = write_config(cfg, params, args, sample_dir, output_dir)
+        use_nuclei(cfg["data"].get("nuclei", "xenium"), sample_dir, output_dir)
+        train(config_path, output_dir, params.get("target_steps", 4000))
+    elif args.stage == "predict":
+        os.chdir(output_dir)
+        predict(config_path, output_dir)
     else:
-        template = params.get("config_template", platform)
-        bidcell_config = output_dir / f"bidcell_config_{template}.yaml"
-        BIDCellModel.get_example_config(template)
-        example_name = f"{template}_example_config.yaml"
-        if os.path.exists(example_name):
-            import shutil
-            shutil.move(example_name, str(bidcell_config))
+        os.chdir(output_dir)
+        post(config_path, sample_dir, output_dir, args.sample_id)
 
-        # Patch auto-detectable paths for the sample
-        PLATFORM_FILES = {
-            "xenium": {
-                "fp_dapi": "morphology_mip.ome.tif",
-                "fp_transcripts": "transcripts.csv.gz",
-            },
-        }
-        with open(bidcell_config) as f:
-            bc_cfg = _yaml.safe_load(f)
-
-        bc_cfg.setdefault("files", {})["data_dir"] = str(sample_dir)
-        for key, fname in PLATFORM_FILES.get(platform, {}).items():
-            bc_cfg["files"][key] = str(sample_dir / fname)
-
-        # Patch in reference files if available
-        if ref_csv and ref_csv.exists():
-            bc_cfg["files"]["fp_ref"] = str(ref_csv)
-        if pos_csv and pos_csv.exists():
-            bc_cfg["files"]["fp_pos_markers"] = str(pos_csv)
-        if neg_csv and neg_csv.exists():
-            bc_cfg["files"]["fp_neg_markers"] = str(neg_csv)
-
-        with open(bidcell_config, "w") as f:
-            _yaml.dump(bc_cfg, f, default_flow_style=False)
-
-        # Check if reference files are still unset — can't run without them
-        ref_keys = ["fp_ref", "fp_pos_markers", "fp_neg_markers"]
-        missing = [k for k in ref_keys if not Path(bc_cfg["files"].get(k, "")).exists()]
-        if missing:
-            print(f"[WARN] BIDCell requires reference files not yet provided: {missing}")
-            print(f"[INFO] Edit the config and rerun with:")
-            print(f"       --bidcell-config {bidcell_config}")
-            print(f"[INFO] Config written to: {bidcell_config}")
-            sys.exit(0)
-
-    @timed("BIDCell full pipeline")
-    def _run():
-        os.chdir(str(output_dir))
-        model = BIDCellModel(str(bidcell_config))
-        model.run_pipeline()
-    _run()
-
-    print("[INFO] BIDCell outputs .tif label masks.")
-    print("[INFO] Resize to DAPI dims with cv2.INTER_NEAREST before Explorer import.")
-
-    elapsed = time.time() - t_start
-    save_run_metadata(output_dir, "bidcell", method_cfg, elapsed)
-    print(f"[DONE] BIDCell — {args.sample_id} — {elapsed / 60:.1f} min")
+    save_run_metadata(output_dir, "bidcell" if args.stage == "post" else f"bidcell_{args.stage}", method_cfg, time.time() - t_start)
+    print(f"[DONE] BIDCell {args.stage} — {args.sample_id} — {(time.time() - t_start) / 60:.1f} min")
 
 
 if __name__ == "__main__":
