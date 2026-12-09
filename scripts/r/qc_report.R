@@ -413,7 +413,7 @@ if (has_segger) {
 
     # ── Quality metrics and MECR vs area: one page, one method key ──
     plain <- base_theme +
-        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+        theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
               panel.grid.major.x = element_blank())
     method_box <- function(df, column, title, ylab) {
         df$method <- factor(df$method, levels = method_levels)
