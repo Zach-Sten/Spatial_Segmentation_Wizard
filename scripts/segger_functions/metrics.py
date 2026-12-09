@@ -86,7 +86,6 @@ def find_mutually_exclusive_genes(
     """
     exclusive_genes = {}
     all_exclusive = []
-    gene_expression = adata.to_df()
     for cell_type, marker_sets in markers.items():
         positive_markers = marker_sets["positive"]
         exclusive_genes[cell_type] = []

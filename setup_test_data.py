@@ -57,7 +57,7 @@ for slide_name, sample_dirs in slides.items():
 
 print(f"\n  {total_samples} sample(s) across {len(slides)} slide(s)")
 print(f"\nDone! Tree created at: {TEST_ROOT.resolve()}")
-print(f"\nNext steps:")
-print(f"  python segmentation_wizard.py --config config/test_config.yaml")
-print(f"  # or run the interactive wizard:")
-print(f"  python segmentation_wizard.py")
+print("\nNext steps:")
+print("  python segmentation_wizard.py --config config/test_config.yaml")
+print("  # or run the interactive wizard:")
+print("  python segmentation_wizard.py")

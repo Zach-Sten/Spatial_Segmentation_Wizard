@@ -654,34 +654,177 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     return pdf_path
 
 
-def _run_multi_sample_qc(args):
-    """Run QC on concatenated h5ads from multiple samples under a single slide_dir."""
-    import scanpy as sc
-    import scipy.sparse as sp
+# ── Steps shared by the single-sample and multi-sample runs ─────────────────────
 
+def _qc_setup(args, qc_name: str):
+    """Config, output folders and thread setup. Returns (method_cfg, output_base, slide_dir, base_dir, qc_dir, t_start)."""
     cfg = load_config(args.config)
     method_cfg = get_method_config(cfg, "cellspa_qc")
     output_base = get_output_base_override(cfg)
-
     slide_dir = Path(args.slide_dir)
+    base_dir = Path(output_base) / slide_dir.name if output_base else slide_dir
+    qc_dir = base_dir / "qc" / qc_name
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    _clean_stale_qc_files(qc_dir)
+    configure_threads()
+    return method_cfg, output_base, slide_dir, base_dir, qc_dir, time.time()
+
+
+def _set_predictions(adata, annot_df):
+    """Copy pred_cell_type / pred_confidence from an annotation table into adata.obs."""
+    for col in ["pred_cell_type", "pred_confidence"]:
+        if col in annot_df.columns:
+            adata.obs[col] = annot_df[col].reindex(adata.obs.index)
+
+
+def _annotate(adata, annot_df, sample_dir=None, xenium: bool = False):
+    """Put an annotation table onto adata.obs and return the table to write to annotations.csv.
+
+    Xenium baseline: obs_names are barcode strings (cell_feature_matrix/barcodes.tsv.gz) but the
+    annotation CSV is indexed by integer position (spatialdata_io xenium_export h5ad). When fewer
+    than 5% of cells match, annotation index i is mapped to barcodes[i].
+    """
+    annot_df.index = annot_df.index.astype(str)
+    adata.obs.index = adata.obs.index.astype(str)
+    _set_predictions(adata, annot_df)
+    annot_out = annot_df
+    if xenium:
+        valid_frac = adata.obs.get("pred_cell_type", pd.Series(dtype=str)).notna().mean()
+        if valid_frac < 0.05 and sample_dir:
+            barcodes_path = Path(sample_dir) / "cell_feature_matrix" / "barcodes.tsv.gz"
+            if barcodes_path.exists():
+                try:
+                    barcodes = pd.read_csv(barcodes_path, header=None, compression="gzip")[0].values
+                    remapped = annot_df.copy()
+                    remapped.index = barcodes[annot_df.index.astype(int)].astype(str)
+                    _set_predictions(adata, remapped)
+                    annot_out = remapped
+                    new_frac = adata.obs.get("pred_cell_type", pd.Series(dtype=str)).notna().mean()
+                    print(f"[INFO] Xenium annotation: mapped via barcodes.tsv.gz ({new_frac:.0%} matched)")
+                except Exception as e:
+                    print(f"[WARN] Xenium barcode mapping failed: {e}")
+            else:
+                print("[WARN] Xenium annotation: barcodes.tsv.gz not found — xenium segger metrics will be skipped")
+    return annot_out
+
+
+def _find_annotation_csv(method: str, sample_id: str, base_dir: Path, method_dir=None, fallback: bool = False):
+    """The classifier's <sample>_predicted_celltypes.csv for one method and sample, or None.
+
+    Xenium annotations live in xenium_export_reseg (not the raw sample folder). For the other
+    methods the file sits beside the h5ad (method_dir). With fallback=True (multi-sample runs)
+    a missing file is also looked for in <method>_reseg/<sample>, then by glob in method_dir,
+    which handles output that landed in a non-standard folder name.
+    """
+    name = f"{sample_id}_predicted_celltypes.csv"
+    if method == "xenium":
+        paths = [base_dir / "xenium_export_reseg" / sample_id / name]
+    else:
+        paths = [method_dir / name] if method_dir else []
+        if fallback:
+            paths.append(base_dir / f"{method}_reseg" / sample_id / name)
+    for path in paths:
+        if path.exists():
+            return path
+    if fallback and method_dir:
+        found = sorted(method_dir.glob("*_predicted_celltypes.csv"))
+        if found:
+            return found[0]
+    return None
+
+
+def _total_transcripts(sample_dirs):
+    """Transcripts summed over the raw sample folders; None if none could be counted."""
+    total = sum(t for t in (count_total_transcripts(d) for d in sample_dirs) if t)
+    return total or None
+
+
+def _compute_method_metrics(method_data: dict, qc_dir: Path, merged_families: dict,
+                            total_transcripts, morpho_fn, after_method=None) -> list:
+    """Summary stats, % transcripts captured, morphology and QC plots for every method.
+
+    morpho_fn(method, adata, output_dir) adds the method's rows to merged_families["morpho"].
+    Returns the per-method summary tables.
+    """
+    import scipy.sparse as sp
+    results = []
+    for method, (adata, output_dir) in method_data.items():
+        print(f"\n── {method} ──")
+        print(f"[INFO] {adata.n_obs} cells × {adata.n_vars} genes")
+
+        @timed(f"Summary stats: {method}")
+        def _summary():
+            return compute_summary_stats(adata, method, qc_dir, acc=merged_families)
+        df = _summary()
+
+        if total_transcripts:
+            X = adata.X
+            assigned = int(X.sum()) if sp.issparse(X) else int(np.sum(X))
+            df["pct_transcripts_captured"] = round(100.0 * assigned / total_transcripts, 2)
+            print(f"[INFO] Transcripts captured: {assigned:,} / {total_transcripts:,} "
+                  f"({df['pct_transcripts_captured'].iloc[0]:.1f}%)")
+        results.append(df)
+
+        @timed(f"Morphological metrics: {method}")
+        def _morpho():
+            morpho_fn(method, adata, output_dir)
+        _morpho()
+
+        generate_qc_plots(adata, method, qc_dir)
+        if after_method is not None:
+            after_method(method, adata)
+    return results
+
+
+def _finish_qc(cellspa_results: list, method_data: dict, merged_families: dict, qc_dir: Path,
+               base_dir: Path, reference_path: str, title: str, make_pages):
+    """Merged CSVs, marker metrics, the comparison table and the PDF.
+
+    make_pages() runs just before the PDF is built and returns the extra keyword arguments for
+    generate_pdf_report (the region page for one sample, the summary page for several).
+    """
+    # One CSV per family with a `method` column — must land before the marker metrics,
+    # which read morpho.csv back for cell areas / centroids.
+    write_merged_families(merged_families, qc_dir)
+
+    # Needs the classifier to have run first
+    print("\n── Segger Metrics ──")
+    compute_marker_metrics(method_data, qc_dir, base_dir, reference_path=reference_path)
+
+    if not cellspa_results:
+        return
+    comparison = pd.concat(cellspa_results, ignore_index=True)
+    comparison_csv = qc_dir / "cellspa.csv"
+    comparison.to_csv(comparison_csv, index=False)
+    print("\n── QC Summary ──")
+    print(comparison.to_string(index=False))
+
+    guide_dir = Path(__file__).parents[2] / "guide_pgs"
+    cv_metrics_path = find_classifier_cache(base_dir, reference_path) / "cv_metrics.json"
+    pages = make_pages()
+
+    @timed("Generate PDF report")
+    def _pdf():
+        return generate_pdf_report(comparison_csv, qc_dir, title, guide_dir,
+                                   cv_metrics_path=cv_metrics_path, **pages)
+    print(f"[INFO] Report: {_pdf()}")
+
+
+def _run_multi_sample_qc(args):
+    """Run QC on concatenated h5ads from multiple samples under a single slide_dir."""
+    import scanpy as sc
+
     sample_ids = args.sample_ids or []
     sample_dirs_map = {}  # sample_id → raw sample dir Path
     if args.sample_dirs:
         for sid, sdir in zip(sample_ids, args.sample_dirs):
             sample_dirs_map[sid] = Path(sdir)
 
-    base_dir = Path(output_base) / slide_dir.name if output_base else slide_dir
-    qc_dir = base_dir / "qc" / "combined"
-    qc_dir.mkdir(parents=True, exist_ok=True)
-    _clean_stale_qc_files(qc_dir)
-
-    configure_threads()
-    t_start = time.time()
+    method_cfg, output_base, slide_dir, base_dir, qc_dir, t_start = _qc_setup(args, "combined")
 
     n = len(sample_ids)
-    label = ", ".join(sample_ids)
     print("=" * 60)
-    print(f"  Multi-Sample QC — {n} samples: {label}")
+    print(f"  Multi-Sample QC — {n} samples: {', '.join(sample_ids)}")
     print(f"  Slide: {slide_dir}")
     print(f"  Output: {qc_dir}")
     print("=" * 60)
@@ -690,10 +833,9 @@ def _run_multi_sample_qc(args):
     methods_multi = discover_completed_methods_multi(slide_dir, sample_ids, output_base)
     print(f"[INFO] Methods found: {', '.join(methods_multi.keys()) or 'none'}")
 
-    # Build method_data: {method: (concatenated_adata, representative_output_dir)}
-    # Also track per-sample info for morphological metrics.
+    # method_data: {method: (concatenated_adata, representative_output_dir)}
     method_data = {}
-    # {method: [(sid, per_sample_adata, output_dir), ...]} — used for morpho
+    # {method: [(sid, per_sample_adata, output_dir), ...]} — used for annotations and morpho
     method_per_sample: dict = {}
 
     # --- Xenium baselines (concatenate across samples) ---
@@ -751,104 +893,56 @@ def _run_multi_sample_qc(args):
     # Merged per-family CSVs — one <family>.csv with a `method` column
     merged_families: dict = {}
 
-    # --- Annotation CSVs: concatenate from each sample (with sample-prefixed cell IDs) ---
-    for method, (adata, output_dir) in method_data.items():
-        all_annot_rows = []
-        for sid in sample_ids:
-            if method == "xenium":
-                annot_csv = base_dir / "xenium_export_reseg" / sid / f"{sid}_predicted_celltypes.csv"
-            else:
-                method_reseg = base_dir / f"{method}_reseg" / sid
-                annot_csv = method_reseg / f"{sid}_predicted_celltypes.csv"
-            if not annot_csv.exists():
-                # Fallback: use the actual resolved sample dir (handles non-standard
-                # directory names where the output landed outside the expected path).
-                for s, _, actual_dir in method_per_sample.get(method, []):
-                    if s == sid:
-                        candidates = sorted(actual_dir.glob("*_predicted_celltypes.csv"))
-                        if candidates:
-                            annot_csv = candidates[0]
-                        break
-            if not annot_csv.exists():
+    # --- Annotation CSVs: one per sample, cell IDs suffixed with the sample like sc.concat does ---
+    for method, (adata, _) in method_data.items():
+        frames = []
+        for sid, sample_adata, sample_out_dir in method_per_sample.get(method, []):
+            annot_csv = _find_annotation_csv(method, sid, base_dir, sample_out_dir, fallback=True)
+            if annot_csv is None:
                 continue
             try:
-                df = pd.read_csv(annot_csv, index_col=0)
-                df.index = (df.index.astype(str) + "-" + sid).astype(str)
-                all_annot_rows.append(df)
+                annot_df = _annotate(sample_adata, pd.read_csv(annot_csv, index_col=0),
+                                     sample_dirs_map.get(sid), method == "xenium")
+                annot_df.index = (annot_df.index.astype(str) + "-" + sid).astype(str)
+                frames.append(annot_df)
             except Exception as e:
                 print(f"[WARN] {method}/{sid} annotation CSV: {e}")
 
-        if all_annot_rows:
-            merged_annot = pd.concat(all_annot_rows)
+        if frames:
+            merged_annot = pd.concat(frames)
             _accumulate_family(merged_families, "annotations",
                                merged_annot.rename_axis("cell_id").reset_index(), method)
             print(f"[INFO] Annotations merged for {method}: {len(merged_annot)} cells")
-            # Merge into adata.obs
             adata.obs.index = adata.obs.index.astype(str)
-            merged_annot.index = merged_annot.index.astype(str)
-            for col in ["pred_cell_type", "pred_confidence"]:
-                if col in merged_annot.columns:
-                    adata.obs[col] = merged_annot[col].reindex(adata.obs.index)
+            _set_predictions(adata, merged_annot)
 
-    # Total transcripts (sum across all samples)
-    total_transcripts = None
-    _total = 0
-    for sid, raw_dir in sample_dirs_map.items():
-        t = count_total_transcripts(raw_dir)
-        if t:
-            _total += t
-    if _total > 0:
-        total_transcripts = _total
+    total_transcripts = _total_transcripts(sample_dirs_map.values())
+    if total_transcripts:
         print(f"[INFO] Total transcripts (all samples): {total_transcripts:,}")
 
-    # Nucleus GDF is per-sample and spatial — skip for multi-sample concatenated QC
-    nucleus_gdf = None
+    # Morphology runs per sample: boundaries and nuclei of different samples do not overlap in space
+    def _morpho(method, adata, output_dir):
+        all_morpho_dfs = []
+        for sid, sample_adata, out_dir in method_per_sample.get(method, []):
+            gdf = load_boundary_geodataframe(out_dir, sample_adata)
+            if gdf is None or len(gdf) == 0:
+                print(f"[INFO] {method}/{sid}: no boundaries — skipping morpho")
+                continue
+            raw_dir = sample_dirs_map.get(sid)
+            nuc_gdf = load_nucleus_geodataframe(raw_dir) if raw_dir else None
+            mdf = compute_morphological_metrics(to_microns(gdf, nuc_gdf), sample_adata, nucleus_gdf=nuc_gdf)
+            if mdf is not None:
+                # Suffix cell_id to match sc.concat obs_names format (cellid-sampleid)
+                mdf["cell_id"] = mdf["cell_id"].astype(str) + "-" + sid
+                all_morpho_dfs.append(mdf)
+        if all_morpho_dfs:
+            combined_morpho = pd.concat(all_morpho_dfs, ignore_index=True)
+            _accumulate_family(merged_families, "morpho", combined_morpho, method)
+            print(f"[INFO] Morpho computed for {method} ({len(combined_morpho)} cells)")
 
-    cellspa_results = []
-    title_label = f"{n} samples"
-
-    for method, (adata, output_dir) in method_data.items():
-        print(f"\n── {method} ──")
-        print(f"[INFO] {adata.n_obs} cells × {adata.n_vars} genes")
-
-        @timed(f"Summary stats: {method}")
-        def _summary():
-            return compute_summary_stats(adata, method, qc_dir, acc=merged_families)
-        df = _summary()
-
-        if total_transcripts:
-            X = adata.X
-            assigned = int(X.sum()) if sp.issparse(X) else int(np.sum(X))
-            df["pct_transcripts_captured"] = round(100.0 * assigned / total_transcripts, 2)
-        cellspa_results.append(df)
-
-        @timed(f"Morphological metrics: {method}")
-        def _morpho(method=method):
-            per_sample = method_per_sample.get(method, [])
-            all_morpho_dfs = []
-            for sid, sample_adata, out_dir in per_sample:
-                gdf = load_boundary_geodataframe(out_dir, sample_adata)
-                if gdf is None or len(gdf) == 0:
-                    print(f"[INFO] {method}/{sid}: no boundaries — skipping morpho")
-                    continue
-                # Load nucleus boundaries for this sample independently (no spatial overlap)
-                raw_dir = sample_dirs_map.get(sid)
-                nuc_gdf = load_nucleus_geodataframe(raw_dir) if raw_dir else None
-                mdf = compute_morphological_metrics(to_microns(gdf, nuc_gdf), sample_adata, nucleus_gdf=nuc_gdf)
-                if mdf is not None:
-                    # Suffix cell_id to match sc.concat obs_names format (cellid-sampleid)
-                    mdf["cell_id"] = mdf["cell_id"].astype(str) + "-" + sid
-                    all_morpho_dfs.append(mdf)
-            if all_morpho_dfs:
-                combined_morpho = pd.concat(all_morpho_dfs, ignore_index=True)
-                _accumulate_family(merged_families, "morpho", combined_morpho, method)
-                print(f"[INFO] Morpho computed for {method} ({len(combined_morpho)} cells)")
-        _morpho()
-
-        generate_qc_plots(adata, method, qc_dir)
-
-        # Save concatenated h5ad for this method (incl. the xenium baseline) so
-        # downstream tools have a single file covering all samples.
+    # Save the concatenated h5ad of each method (incl. the xenium baseline) so downstream
+    # tools have a single file covering all samples.
+    def _save_concat(method, adata):
         try:
             concat_path = base_dir / "qc" / f"{method}_concat.h5ad"
             adata.write_h5ad(concat_path)
@@ -856,42 +950,120 @@ def _run_multi_sample_qc(args):
         except Exception as e:
             print(f"[WARN] Could not save concat h5ad for {method}: {e}")
 
-    # One CSV per family with a `method` column — must land before segger,
-    # which reads morpho.csv back for cell areas / centroids.
-    write_merged_families(merged_families, qc_dir)
-
-    print("\n── Segger Metrics ──")
-    compute_segger_metrics(method_data, qc_dir, base_dir,
-                           reference_path=args.reference_path or "")
-
-    if cellspa_results:
-        comparison = pd.concat(cellspa_results, ignore_index=True)
-        comparison_csv = qc_dir / "cellspa.csv"
-        comparison.to_csv(comparison_csv, index=False)
-        print(f"\n── QC Summary ──")
-        print(comparison.to_string(index=False))
-
-        guide_dir = Path(__file__).parents[2] / "guide_pgs"
-        ref_path = args.reference_path or ""
-        cv_metrics_path = find_classifier_cache(base_dir, ref_path) / "cv_metrics.json"
-
-        summary_page = generate_multi_sample_summary_page(method_data, qc_dir)
-
-        @timed("Generate PDF report")
-        def _pdf():
-            return generate_pdf_report(
-                comparison_csv, qc_dir,
-                f"Combined ({title_label})",
-                guide_dir,
-                cv_metrics_path=cv_metrics_path,
-                multi_sample_summary_page=summary_page,
-            )
-        pdf_path = _pdf()
-        print(f"[INFO] Report: {pdf_path}")
+    cellspa_results = _compute_method_metrics(method_data, qc_dir, merged_families,
+                                              total_transcripts, _morpho, after_method=_save_concat)
+    _finish_qc(cellspa_results, method_data, merged_families, qc_dir, base_dir,
+               args.reference_path or "", f"Combined ({n} samples)",
+               make_pages=lambda: {"multi_sample_summary_page":
+                                   generate_multi_sample_summary_page(method_data, qc_dir)})
 
     elapsed = time.time() - t_start
     save_run_metadata(qc_dir, "qc", method_cfg, elapsed)
-    print(f"\n[DONE] Multi-Sample QC — {title_label} — {elapsed / 60:.1f} min")
+    print(f"\n[DONE] Multi-Sample QC — {n} samples — {elapsed / 60:.1f} min")
+
+
+def _run_single_sample_qc(args):
+    """Run QC on one sample: the Xenium baseline plus every completed method."""
+    import scanpy as sc
+
+    method_cfg, output_base, slide_dir, base_dir, qc_dir, t_start = _qc_setup(args, args.sample_id)
+    sample_dir = Path(args.sample_dir) if args.sample_dir else None
+
+    print("=" * 60)
+    print(f"  QC — {args.sample_id}")
+    print("=" * 60)
+
+    # Count total transcripts once for % capture calculation
+    total_transcripts = None
+    if sample_dir:
+        total_transcripts = _total_transcripts([sample_dir])
+        if total_transcripts:
+            print(f"[INFO] Total transcripts in sample: {total_transcripts:,}")
+        else:
+            print("[WARN] Could not count total transcripts — % capture will be skipped")
+
+    # Auto-discover completed reseg methods
+    discovered = discover_completed_methods(slide_dir, args.sample_id, output_base)
+    if discovered:
+        print(f"[INFO] Reseg results found: {', '.join(discovered.keys())}")
+    else:
+        print(f"[INFO] No reseg results found under {slide_dir}")
+
+    # Build method → (adata, output_dir) — xenium baseline first, then reseg methods
+    method_data = {}
+
+    if sample_dir:
+        baseline = load_xenium_baseline(sample_dir)
+        if baseline is not None:
+            method_data["xenium"] = (baseline, sample_dir)
+            print(f"[INFO] Xenium baseline: {baseline.n_obs} cells × {baseline.n_vars} genes")
+
+    for method, h5ad_path in discovered.items():
+        try:
+            method_data[method] = (sc.read_h5ad(h5ad_path), h5ad_path.parent)
+        except Exception as e:
+            print(f"[WARN] Could not load {method}: {e}")
+
+    if not method_data:
+        print("[WARN] No data to compare (no reseg results and no Xenium baseline found)")
+        save_run_metadata(qc_dir, "qc", method_cfg, time.time() - t_start)
+        sys.exit(0)
+
+    print(f"[INFO] Methods to compare: {', '.join(method_data.keys())}\n")
+
+    # Merged per-family CSVs — one <family>.csv with a `method` column
+    merged_families: dict = {}
+
+    # Annotations from the classifier go into the merged annotations.csv and onto adata.obs
+    for method, (adata, output_dir) in method_data.items():
+        annot_csv = _find_annotation_csv(method, args.sample_id, base_dir, output_dir)
+        if annot_csv is None:
+            continue
+        print(f"[INFO] Annotation CSV found for {method}: {annot_csv.name}")
+        annot_out = _annotate(adata, pd.read_csv(annot_csv, index_col=0), sample_dir, method == "xenium")
+        _accumulate_family(merged_families, "annotations",
+                           annot_out.rename_axis("cell_id").reset_index(), method)
+
+    # Load Xenium nucleus boundaries once — spatially joined against every method's
+    # cell polygons so nuclear_ratio is available for proseg/baysor too.
+    nucleus_gdf = None
+    if sample_dir:
+        nucleus_gdf = load_nucleus_geodataframe(sample_dir)
+        if nucleus_gdf is None:
+            print("[INFO] No nucleus boundaries found — nuclear_ratio will be skipped")
+
+    outlines = {}   # method → GeoSeries in microns, for the region comparison page
+
+    def _morpho(method, adata, output_dir):
+        gdf = load_boundary_geodataframe(output_dir, adata)
+        if gdf is None or len(gdf) == 0:
+            print(f"[INFO] No boundaries available for {method} — skipping morpho metrics")
+            return
+        gdf = to_microns(gdf, nucleus_gdf)
+        outlines[method] = gdf.geometry
+        morpho_df = compute_morphological_metrics(gdf, adata, nucleus_gdf=nucleus_gdf)
+        if morpho_df is not None:
+            _accumulate_family(merged_families, "morpho", morpho_df, method)
+            print(f"[INFO] Morphological metrics computed for {method} ({len(morpho_df)} cells)")
+
+    region_page = qc_dir / "_temp_region_page.pdf"
+
+    def _make_pages():
+        if sample_dir:
+            try:
+                generate_region_page(outlines, sample_dir, region_page, nuclei=nucleus_gdf)
+            except Exception as e:
+                print(f"[WARN] Region page failed: {e}")
+        return {"region_page": region_page}
+
+    cellspa_results = _compute_method_metrics(method_data, qc_dir, merged_families,
+                                              total_transcripts, _morpho)
+    _finish_qc(cellspa_results, method_data, merged_families, qc_dir, base_dir,
+               args.reference_path or "", args.sample_id, make_pages=_make_pages)
+
+    elapsed = time.time() - t_start
+    save_run_metadata(qc_dir, "qc", method_cfg, elapsed)
+    print(f"\n[DONE] QC — {args.sample_id} — {elapsed / 60:.1f} min")
 
 
 @timed("Generate QC plots")
@@ -941,10 +1113,11 @@ def find_classifier_cache(base_dir: Path, reference_path: str = "") -> Path:
                 base_dir / name)
 
 
-def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
+def compute_marker_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
                            reference_path: str = ""):
-    """Compute segger QC metrics (contamination, MECR, sensitivity, quantized MECR area)
-    for each method that has pred_cell_type annotations.
+    """Compute marker-based QC metrics (contamination, MECR, sensitivity, quantized MECR area)
+    for every method that has pred_cell_type annotations (not just Segger; the metric
+    code lives in segger_functions and the output CSVs keep the segger_ prefix).
 
     Requires markers.pkl and gene_pairs.pkl in classifier_cache/ (generated by the
     classifier script). Results are saved as CSVs for the R report to plot.
@@ -1075,7 +1248,7 @@ def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
                 )
                 contam_long["method"] = method
                 contam_all.append(contam_long)
-                print(f"[INFO]   Contamination computed")
+                print("[INFO]   Contamination computed")
         except Exception as e:
             print(f"[WARN]   Contamination failed for {method}: {e}")
 
@@ -1086,7 +1259,7 @@ def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
                     for ct, vals in sens.items() for v in vals]
             if rows:
                 sens_all.append(pd.DataFrame(rows))
-                print(f"[INFO]   Sensitivity computed")
+                print("[INFO]   Sensitivity computed")
         except Exception as e:
             print(f"[WARN]   Sensitivity failed for {method}: {e}")
 
@@ -1097,7 +1270,7 @@ def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
                 qmecr_df["method"] = method
                 if len(qmecr_df) > 0:
                     qmecr_all.append(qmecr_df)
-                    print(f"[INFO]   Quantized MECR area computed")
+                    print("[INFO]   Quantized MECR area computed")
             except Exception as e:
                 print(f"[WARN]   Quantized MECR area failed for {method}: {e}")
 
@@ -1228,208 +1401,10 @@ def main():
 
     if args.multi_sample:
         _run_multi_sample_qc(args)
-        return
-
-    if not args.sample_id:
-        parser.error("--sample-id is required for single-sample mode (or use --multi-sample)")
-
-    cfg = load_config(args.config)
-    method_cfg = get_method_config(cfg, "cellspa_qc")
-    output_base = get_output_base_override(cfg)
-
-    slide_dir = Path(args.slide_dir)
-    qc_dir = (Path(output_base) / slide_dir.name if output_base else slide_dir) / "qc" / args.sample_id
-    qc_dir.mkdir(parents=True, exist_ok=True)
-    _clean_stale_qc_files(qc_dir)
-
-    configure_threads()
-    t_start = time.time()
-
-    print("=" * 60)
-    print(f"  QC — {args.sample_id}")
-    print("=" * 60)
-
-    # Count total transcripts once for % capture calculation
-    total_transcripts = None
-    if args.sample_dir:
-        total_transcripts = count_total_transcripts(Path(args.sample_dir))
-        if total_transcripts:
-            print(f"[INFO] Total transcripts in sample: {total_transcripts:,}")
-        else:
-            print("[WARN] Could not count total transcripts — % capture will be skipped")
-
-    # Auto-discover completed reseg methods
-    discovered = discover_completed_methods(slide_dir, args.sample_id, output_base)
-    if discovered:
-        print(f"[INFO] Reseg results found: {', '.join(discovered.keys())}")
+    elif args.sample_id:
+        _run_single_sample_qc(args)
     else:
-        print(f"[INFO] No reseg results found under {slide_dir}")
-
-    import scanpy as sc
-    import scipy.sparse as sp
-
-    # Build method → (adata, output_dir) — xenium baseline first, then reseg methods
-    method_data = {}
-
-    if args.sample_dir:
-        baseline = load_xenium_baseline(Path(args.sample_dir))
-        if baseline is not None:
-            method_data["xenium"] = (baseline, Path(args.sample_dir))
-            print(f"[INFO] Xenium baseline: {baseline.n_obs} cells × {baseline.n_vars} genes")
-
-    for method, h5ad_path in discovered.items():
-        try:
-            method_data[method] = (sc.read_h5ad(h5ad_path), h5ad_path.parent)
-        except Exception as e:
-            print(f"[WARN] Could not load {method}: {e}")
-
-    if not method_data:
-        print("[WARN] No data to compare (no reseg results and no Xenium baseline found)")
-        elapsed = time.time() - t_start
-        save_run_metadata(qc_dir, "qc", method_cfg, elapsed)
-        sys.exit(0)
-
-    print(f"[INFO] Methods to compare: {', '.join(method_data.keys())}\n")
-
-    # Merged per-family CSVs — one <family>.csv with a `method` column
-    merged_families: dict = {}
-
-    # Collect annotation CSVs from classifier output into the merged annotations.csv.
-    # The classifier writes {sample_id}_predicted_celltypes.csv alongside the h5ad.
-    base_dir = Path(output_base) / slide_dir.name if output_base else slide_dir
-    for method, (adata, output_dir) in method_data.items():
-        if method == "xenium":
-            # Annotations for xenium baseline come from xenium_export_reseg (not the raw dir)
-            annot_csv = base_dir / "xenium_export_reseg" / args.sample_id / f"{args.sample_id}_predicted_celltypes.csv"
-        else:
-            annot_csv = output_dir / f"{args.sample_id}_predicted_celltypes.csv"
-        if annot_csv.exists():
-            print(f"[INFO] Annotation CSV found for {method}: {annot_csv.name}")
-            # Merge annotations into adata.obs so segger metrics can use them
-            annot_df = pd.read_csv(annot_csv, index_col=0)
-            annot_df.index = annot_df.index.astype(str)
-            adata.obs.index = adata.obs.index.astype(str)
-            for col in ["pred_cell_type", "pred_confidence"]:
-                if col in annot_df.columns:
-                    adata.obs[col] = annot_df[col].reindex(adata.obs.index)
-            annot_out = annot_df
-            # Xenium: fix cell ID mismatch between baseline and annotation CSV.
-            # Baseline obs_names = barcode strings (from cell_feature_matrix/barcodes.tsv.gz).
-            # Annotation CSV indices = integer positions (from spatialdata_io xenium_export h5ad).
-            # Fix: read barcodes.tsv.gz in positional order; annotation index i → barcodes[i].
-            if method == "xenium":
-                valid_frac = adata.obs.get("pred_cell_type", pd.Series(dtype=str)).notna().mean()
-                if valid_frac < 0.05 and args.sample_dir:
-                    _barcodes_path = Path(args.sample_dir) / "cell_feature_matrix" / "barcodes.tsv.gz"
-                    if _barcodes_path.exists():
-                        try:
-                            _barcodes = pd.read_csv(_barcodes_path, header=None, compression="gzip")[0].values
-                            _idx_ints = annot_df.index.astype(int)
-                            _remapped = annot_df.copy()
-                            _remapped.index = _barcodes[_idx_ints].astype(str)
-                            for col in ["pred_cell_type", "pred_confidence"]:
-                                if col in _remapped.columns:
-                                    adata.obs[col] = _remapped[col].reindex(adata.obs.index)
-                            annot_out = _remapped
-                            new_frac = adata.obs.get("pred_cell_type", pd.Series(dtype=str)).notna().mean()
-                            print(f"[INFO] Xenium annotation: mapped via barcodes.tsv.gz ({new_frac:.0%} matched)")
-                        except Exception as _e:
-                            print(f"[WARN] Xenium barcode mapping failed: {_e}")
-                    else:
-                        print("[WARN] Xenium annotation: barcodes.tsv.gz not found — xenium segger metrics will be skipped")
-            _accumulate_family(merged_families, "annotations",
-                               annot_out.rename_axis("cell_id").reset_index(), method)
-
-    # Load Xenium nucleus boundaries once — spatially joined against every method's
-    # cell polygons so nuclear_ratio is available for proseg/baysor too.
-    nucleus_gdf = None
-    if args.sample_dir:
-        nucleus_gdf = load_nucleus_geodataframe(Path(args.sample_dir))
-        if nucleus_gdf is None:
-            print("[INFO] No nucleus boundaries found — nuclear_ratio will be skipped")
-
-    cellspa_results = []
-    outlines = {}   # method → GeoSeries in microns, for the region comparison page
-
-    for method, (adata, output_dir) in method_data.items():
-        print(f"\n── {method} ──")
-        print(f"[INFO] {adata.n_obs} cells × {adata.n_vars} genes")
-
-        # ── Summary QC stats ──
-        @timed(f"Summary stats: {method}")
-        def _summary():
-            return compute_summary_stats(adata, method, qc_dir, acc=merged_families)
-        df = _summary()
-
-        # % transcripts captured
-        if total_transcripts:
-            X = adata.X
-            assigned = int(X.sum()) if sp.issparse(X) else int(np.sum(X))
-            df["pct_transcripts_captured"] = round(100.0 * assigned / total_transcripts, 2)
-            print(f"[INFO] Transcripts captured: {assigned:,} / {total_transcripts:,} "
-                  f"({df['pct_transcripts_captured'].iloc[0]:.1f}%)")
-
-        cellspa_results.append(df)
-
-        # ── Python morphological metrics ──
-        @timed(f"Morphological metrics: {method}")
-        def _morpho():
-            gdf = load_boundary_geodataframe(output_dir, adata)
-            if gdf is None or len(gdf) == 0:
-                print(f"[INFO] No boundaries available for {method} — skipping morpho metrics")
-                return
-
-            gdf = to_microns(gdf, nucleus_gdf)
-            outlines[method] = gdf.geometry
-            morpho_df = compute_morphological_metrics(gdf, adata, nucleus_gdf=nucleus_gdf)
-            if morpho_df is not None:
-                _accumulate_family(merged_families, "morpho", morpho_df, method)
-                print(f"[INFO] Morphological metrics computed for {method} ({len(morpho_df)} cells)")
-        _morpho()
-
-        # Python QC plots
-        generate_qc_plots(adata, method, qc_dir)
-
-    # One CSV per family with a `method` column — must land before segger,
-    # which reads morpho.csv back for cell areas / centroids.
-    write_merged_families(merged_families, qc_dir)
-
-    # ── Segger QC metrics (requires classifier to have run first) ──
-    print("\n── Segger Metrics ──")
-    compute_segger_metrics(method_data, qc_dir, base_dir,
-                           reference_path=args.reference_path or "")
-
-    # Combined CellSPA comparison table + PDF report
-    if cellspa_results:
-        comparison = pd.concat(cellspa_results, ignore_index=True)
-        comparison_csv = qc_dir / "cellspa.csv"
-        comparison.to_csv(comparison_csv, index=False)
-        print(f"\n── QC Summary ──")
-        print(comparison.to_string(index=False))
-
-        guide_dir = Path(__file__).parents[2] / "guide_pgs"
-
-        # Discover cv_metrics.json from classifier cache (same logic as compute_segger_metrics)
-        ref_path = args.reference_path or ""
-        cv_metrics_path = find_classifier_cache(base_dir, ref_path) / "cv_metrics.json"
-
-        region_page = qc_dir / "_temp_region_page.pdf"
-        if args.sample_dir:
-            try:
-                generate_region_page(outlines, Path(args.sample_dir), region_page, nuclei=nucleus_gdf)
-            except Exception as e:
-                print(f"[WARN] Region page failed: {e}")
-
-        @timed("Generate PDF report")
-        def _pdf():
-            return generate_pdf_report(comparison_csv, qc_dir, args.sample_id, guide_dir,
-                                       cv_metrics_path=cv_metrics_path, region_page=region_page)
-        pdf_path = _pdf()
-        print(f"[INFO] Report: {pdf_path}")
-
-    elapsed = time.time() - t_start
-    save_run_metadata(qc_dir, "qc", method_cfg, elapsed)
-    print(f"\n[DONE] QC — {args.sample_id} — {elapsed / 60:.1f} min")
+        parser.error("--sample-id is required for single-sample mode (or use --multi-sample)")
 
 
 if __name__ == "__main__":

@@ -180,7 +180,6 @@ def build_output(output_dir: Path, sample_id: str):
     """Load FastReseg R outputs → AnnData + GeoParquet boundaries."""
     import scanpy as sc
     import scipy.io
-    import scipy.sparse as sp
     import geopandas as gpd
     from shapely.geometry import MultiPoint
 
@@ -373,7 +372,6 @@ def export_to_explorer(sample_dir: Path, output_dir: Path, sample_id: str,
     print(f"[INFO] h5ad saved with integer obs_names ({len(adata)} cells)")
 
     # Rewrite cell_boundaries.parquet with integer cell_ids so QC can match it to the h5ad
-    import pandas as pd
     gdf_out = gdf.copy()
     gdf_out["cell_id"] = integer_ids
     gdf_out = gdf_out.set_index("cell_id")

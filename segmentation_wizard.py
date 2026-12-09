@@ -62,25 +62,25 @@ def banner():
     print()
     print(f"{'━' * w}")
     print(f"{BOLD}{PURPLE}")
-    print(f"    ·  ✦      ·    ✧        ✦   ·      ✧    ·   ✦     ·")
-    print(f"  ✧       ·       ✦    ·  ✧       ·  ✦      ✧       ·")
-    print(f"")
-    print(f"  ███████╗██████╗  █████╗ ████████╗██╗ █████╗ ██╗")
-    print(f"  ██╔════╝██╔══██╗██╔══██╗╚══██╔══╝██║██╔══██╗██║")
-    print(f"  ███████╗██████╔╝███████║   ██║   ██║███████║██║")
-    print(f"  ╚════██║██╔═══╝ ██╔══██║   ██║   ██║██╔══██║██║")
-    print(f"  ███████║██║     ██║  ██║   ██║   ██║██║  ██║███████╗")
-    print(f"  ╚══════╝╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚═╝╚═╝  ╚═╝╚══════╝")
-    print(f"  ███████╗███████╗ ██████╗    ██╗    ██╗██╗███████╗")
-    print(f"  ██╔════╝██╔════╝██╔════╝    ██║    ██║██║╚══███╔╝")
-    print(f"  ███████╗█████╗  ██║  ███╗   ██║ █╗ ██║██║  ███╔╝")
-    print(f"  ╚════██║██╔══╝  ██║   ██║   ██║███╗██║██║ ███╔╝")
-    print(f"  ███████║███████╗╚██████╔╝   ╚███╔███╔╝██║███████╗")
-    print(f"  ╚══════╝╚══════╝ ╚═════╝     ╚══╝╚══╝ ╚═╝╚══════╝")
-    print(f"")
+    print("    ·  ✦      ·    ✧        ✦   ·      ✧    ·   ✦     ·")
+    print("  ✧       ·       ✦    ·  ✧       ·  ✦      ✧       ·")
+    print("")
+    print("  ███████╗██████╗  █████╗ ████████╗██╗ █████╗ ██╗")
+    print("  ██╔════╝██╔══██╗██╔══██╗╚══██╔══╝██║██╔══██╗██║")
+    print("  ███████╗██████╔╝███████║   ██║   ██║███████║██║")
+    print("  ╚════██║██╔═══╝ ██╔══██║   ██║   ██║██╔══██║██║")
+    print("  ███████║██║     ██║  ██║   ██║   ██║██║  ██║███████╗")
+    print("  ╚══════╝╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚═╝╚═╝  ╚═╝╚══════╝")
+    print("  ███████╗███████╗ ██████╗    ██╗    ██╗██╗███████╗")
+    print("  ██╔════╝██╔════╝██╔════╝    ██║    ██║██║╚══███╔╝")
+    print("  ███████╗█████╗  ██║  ███╗   ██║ █╗ ██║██║  ███╔╝")
+    print("  ╚════██║██╔══╝  ██║   ██║   ██║███╗██║██║ ███╔╝")
+    print("  ███████║███████╗╚██████╔╝   ╚███╔███╔╝██║███████╗")
+    print("  ╚══════╝╚══════╝ ╚═════╝     ╚══╝╚══╝ ╚═╝╚══════╝")
+    print("")
 
-    print(f"  ·    ✧      ✦  ·       ✧   ·    ✦      ·  ✧     ✦  ·")
-    print(f"    ✦     ·  ✧      ·  ✦    ✧     ·   ✦    ·    ✧")
+    print("  ·    ✧      ✦  ·       ✧   ·    ✦      ·  ✧     ✦  ·")
+    print("    ✦     ·  ✧      ·  ✦    ✧     ·   ✦    ·    ✧")
     print(f"{RESET}")
     print(f"  {PURPLE}✦ ProSeg · Baysor · Cellpose · Mesmer · Segger · Bering · BIDCell · FastReseg · ComSeg ✦{RESET}")
     print(f"{'━' * w}")
@@ -486,7 +486,6 @@ def wizard():
 
 def print_config_review(cfg):
     """Pretty-print the config for review."""
-    w = width()
     section("Configuration Review")
 
     data = cfg.get("data", {})
@@ -618,10 +617,10 @@ def _generate_chain_notify_script(
         "",
         f"cd {pipeline_root}",
         "",
-        f"python scripts/utils/notify_chain.py \\",
+        "python scripts/utils/notify_chain.py \\",
         f"    --email {email} \\",
         f"    --manifest {manifest_path} \\",
-        f"    --event finish \\",
+        "    --event finish \\",
     ]
     if attach_args:
         lines.append(f"    --attachments {attach_args}")
@@ -791,9 +790,9 @@ def generate_and_submit(cfg, config_path, do_submit=False):
     print()
 
     PURPLE = "\033[35m"
-    print(PURPLE + BOLD + f"    ·  ✦      ·    ✧        ✦   ·      ✧    ·   ✦     ·" + RESET)
-    print(PURPLE + BOLD + f"·  ✦      ·   ✧    ·   Off I go!   ✧   ·   ✦   ·   ✧ · " + RESET)
-    print(PURPLE + BOLD + f"  ✧       ·       ✦    ·  ✧       ·  ✦      ✧       ·" + RESET)
+    print(PURPLE + BOLD + "    ·  ✦      ·    ✧        ✦   ·      ✧    ·   ✦     ·" + RESET)
+    print(PURPLE + BOLD + "·  ✦      ·   ✧    ·   Off I go!   ✧   ·   ✦   ·   ✧ · " + RESET)
+    print(PURPLE + BOLD + "  ✧       ·       ✦    ·  ✧       ·  ✦      ✧       ·" + RESET)
     rocket = r"""
                                   ....
                                 .'' .'''
@@ -829,8 +828,8 @@ def generate_and_submit(cfg, config_path, do_submit=False):
                           \
 """
     print(PURPLE + BOLD + rocket + RESET)
-    print(PURPLE + BOLD + f"    ·  ✦      ·    ✧        ✦   ·      ✧    ·   ✦     ·" + RESET)
-    print(PURPLE + BOLD + f"  ✧       ·       ✦    ·  ✧       ·  ✦      ✧       ·" + RESET)
+    print(PURPLE + BOLD + "    ·  ✦      ·    ✧        ✦   ·      ✧    ·   ✦     ·" + RESET)
+    print(PURPLE + BOLD + "  ✧       ·       ✦    ·  ✧       ·  ✦      ✧       ·" + RESET)
 
 
 # ============================================================================
@@ -892,11 +891,11 @@ def main():
         print(f"  {DIM}Generating scripts anyway (paths will be baked in from config){RESET}\n")
 
     # ── Generate + Submit ──
-    print(f"  Generate SLURM scripts?")
+    print("  Generate SLURM scripts?")
     print(f"   {GREEN}*{RESET} y) generate and run")
-    print(f"     g) generate only")
-    print(f"     n) cancel")
-    action = input(f"  Choice [y]: ").strip().lower()
+    print("     g) generate only")
+    print("     n) cancel")
+    action = input("  Choice [y]: ").strip().lower()
     if not action:
         action = "y"
 

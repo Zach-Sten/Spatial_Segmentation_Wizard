@@ -13,8 +13,8 @@ import os
 import re
 import yaml
 from pathlib import Path
-from dataclasses import dataclass, field
-from typing import List, Optional
+from dataclasses import dataclass
+from typing import List
 
 
 # Platforms the loader can actually read.

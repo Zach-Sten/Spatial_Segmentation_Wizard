@@ -140,6 +140,33 @@ and root or fakeroot. Check an image with `apptainer test <image>.sif`; check on
 `apptainer exec <image>.sif /opt/miniforge3/envs/spatial_segmentation_env/bin/python -c "import sopa"`.
 Some pieces (Segger, GPU libraries) only warn at build time, so test them on a GPU node.
 
+## QC report
+
+`scripts/python/run_qc.py` computes metrics and writes CSVs/matrices to `qc/<sample>` (single
+sample) or `qc/combined` (`--multi-sample`, which concatenates samples and suffixes cell IDs with
+`-<sample>`). `scripts/r/qc_report.R` draws the pages and Ghostscript stitches them into
+`qc_report.pdf`.
+
+- **Page order**: guide, region comparison (2 pages), QC summary, morphology guide, morphology
+  box plots, cell types (composition plus counts with a broken y axis), contamination heatmaps,
+  then the marker-metric pages (MECR, contamination, sensitivity, MECR vs area).
+- **Region comparison**: nuclear methods first (10x nuclei, cellpose, stardist, mesmer_nuclear),
+  then 10x cells and the whole-cell methods. Single-sample runs only.
+- **Method names**: the pipeline uses `comseg` and `fastreseg` (10x-cluster FastReseg). Results
+  folders from older runs may still use the old names (`comseg_parallel`); QC looks for the new
+  ones, so copy or rename those files.
+- **Code layout**: `_qc_setup`, `_annotate`, `_find_annotation_csv`, `_compute_method_metrics` and
+  `_finish_qc` are shared; `_run_single_sample_qc` and `_run_multi_sample_qc` only differ in how
+  data is loaded. The marker-metric function is `compute_marker_metrics`. The output files still
+  carry the old `segger_*.csv` names.
+- **Gs flag**: stitching must pass `-dAutoRotatePages=/None`, or pages with vertical text turn.
+- **Fonts**: the R `pdf()` device only has base PostScript fonts (Helvetica works, Georgia and
+  Avenir do not).
+- **Not reproducible by design**: `segger_sensitivity.csv` subsamples cell types over 1,000 cells
+  with an unseeded RNG, so two identical runs differ. Contamination differs only at ~1e-14.
+- **Runtime**: the marker metrics dominate (about an hour for ~3.4k cells and 9 methods with 4
+  CPUs), and slow further when jobs share a node. Multi-sample runs took about 2.6 h.
+
 ## Models
 
 Compute nodes often have no internet, so weights are baked into the image.

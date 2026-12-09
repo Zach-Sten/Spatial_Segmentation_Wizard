@@ -7,7 +7,6 @@ Data loading, saving, export, thread setup, and the common CLI contract.
 import os
 import time
 import argparse
-import warnings
 from pathlib import Path
 from functools import wraps
 

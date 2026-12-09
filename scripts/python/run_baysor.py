@@ -12,7 +12,6 @@ import stat
 import shutil
 import tempfile
 import time
-import asyncio
 import warnings
 from pathlib import Path
 
@@ -287,7 +286,7 @@ def main():
         try:
             _run()
             break  # success
-        except RuntimeError as e:
+        except RuntimeError:
             if not patch_correction:
                 raise
             next_width = patch_width + patch_correction_step

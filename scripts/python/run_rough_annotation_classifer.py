@@ -34,7 +34,6 @@ from tqdm import tqdm
 
 from sklearn.model_selection import StratifiedKFold, cross_validate
 from sklearn.preprocessing import LabelEncoder
-from sklearn.metrics import classification_report, balanced_accuracy_score
 from sklearn.utils.class_weight import compute_sample_weight
 import xgboost as xgb
 
@@ -91,30 +90,6 @@ def counts_to_raw(adata, desc="Extracting raw counts"):
         X = X.toarray()
     print(f"  {desc}...")
     return X.astype(np.float32)
-
-
-# ── Gene alignment ───────────────────────────────────────────────────────────
-
-def align_genes(ref, query):
-    """
-    Subset both AnnData objects to their shared genes in the same order.
-
-    Returns (ref_subset, query_subset). Raises if there is no overlap,
-    warns if overlap is suspiciously low (likely a gene name format mismatch).
-    """
-    common = ref.var_names.intersection(query.var_names)
-    n_common = len(common)
-    if n_common == 0:
-        raise ValueError(
-            "Reference and query share no gene names. "
-            "Check that both use the same format (gene symbols vs Ensembl IDs)."
-        )
-    n_ref, n_q = len(ref.var_names), len(query.var_names)
-    pct = 100 * n_common / min(n_ref, n_q)
-    print(f"[INFO] Gene alignment: {n_ref} ref × {n_q} query → {n_common} shared ({pct:.0f}%)")
-    if pct < 50:
-        print("[WARN] Fewer than 50% of genes overlap — check gene name format.")
-    return ref[:, common].copy(), query[:, common].copy()
 
 
 # ── Classifier ───────────────────────────────────────────────────────────────
@@ -247,7 +222,7 @@ def load_classifier_cache(cache_dir: Path,
         cached_rank = meta.get("use_rank", True)
         celltype_col_clean = celltype_col.strip("'\"") if celltype_col else celltype_col
         if cached_ref != current_ref or (celltype_col_clean and cached_col != celltype_col_clean) or cached_rank != use_rank:
-            print(f"[INFO] Cache mismatch — retraining.")
+            print("[INFO] Cache mismatch — retraining.")
             print(f"[INFO]   cached:  {cached_ref}  col={cached_col}  rank={cached_rank}")
             print(f"[INFO]   current: {current_ref}  col={celltype_col}  rank={use_rank}")
             return None, None, None

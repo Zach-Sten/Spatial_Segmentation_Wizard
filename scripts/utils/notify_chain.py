@@ -127,7 +127,7 @@ def send_start(manifest: dict, email: str):
     if _sendmail(msg):
         print(f"[NOTIFY] chain start → {email}")
     else:
-        print(f"[NOTIFY] chain start send failed (sendmail not available?)")
+        print("[NOTIFY] chain start send failed (sendmail not available?)")
 
 
 
@@ -176,7 +176,7 @@ def send_finish(manifest: dict, email: str, attachments: list = None):
         attach_note = f" (+{len(valid_attach)} PDF)" if valid_attach else ""
         print(f"[NOTIFY] chain finish → {email}{attach_note}")
     else:
-        print(f"[NOTIFY] chain finish send failed")
+        print("[NOTIFY] chain finish send failed")
 
 
 

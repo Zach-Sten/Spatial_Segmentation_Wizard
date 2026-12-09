@@ -212,10 +212,10 @@ def main():
             _stage_model_for_keras(model_type, candidate)
             _install_worker_patch(candidate)
         else:
-            print(f"[WARN] Source model dir not found — workers will attempt download (will fail on compute nodes)")
+            print("[WARN] Source model dir not found — workers will attempt download (will fail on compute nodes)")
     else:
-        print(f"[WARN] No model source: seg_models_path not set and STARDIST_MODELS_DIR not in "
-              f"container env (pre-multienv image?) — workers will attempt download (will fail on compute nodes)")
+        print("[WARN] No model source: seg_models_path not set and STARDIST_MODELS_DIR not in "
+              "container env (pre-multienv image?) — workers will attempt download (will fail on compute nodes)")
 
     cpus = configure_threads()
     configure_dask(cpus)

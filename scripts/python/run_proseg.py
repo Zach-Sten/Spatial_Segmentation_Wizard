@@ -92,7 +92,7 @@ def main():
     if params.get("export_expected_counts", True) and os.path.exists(exp_path):
         adata = replace_proseg_counts(adata, exp_path)
         adata.write_h5ad(output_dir / f"{args.sample_id}.h5ad")
-        print(f"[INFO] Re-saved h5ad with integer counts")
+        print("[INFO] Re-saved h5ad with integer counts")
 
     elapsed = time.time() - t_start
     save_run_metadata(output_dir, "proseg", method_cfg, elapsed)
