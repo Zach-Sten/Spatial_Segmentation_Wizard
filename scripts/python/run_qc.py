@@ -24,7 +24,7 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from utils.config_loader import load_config, get_method_config, get_output_base_override
-from utils.data_io import configure_threads, save_run_metadata, timed
+from utils.data_io import PIXEL_UM, configure_threads, save_run_metadata, timed
 
 
 # CellSPA was removed 2026-08-13: its usage had shrunk to one tryCatch'd
@@ -80,6 +80,11 @@ def load_boundary_geodataframe(method_output_dir: Path, adata) -> Optional[objec
     try:
         gdf = gpd.read_parquet(boundary_parquet)
         gdf.index = gdf.index.astype(str)
+        # Some outputs name their cells in a cell_id column and leave a row-number index
+        if "cell_id" in gdf.columns:
+            ids = gdf["cell_id"].astype(str)
+            if (ids != gdf.index).any() and ids.isin(cell_ids).sum() >= gdf.index.isin(cell_ids).sum():
+                gdf.index = ids.to_numpy()
         gdf = gdf[gdf.index.isin(cell_ids)].copy()
 
         # Resolve MultiPolygon: keep largest component
@@ -167,6 +172,109 @@ def load_nucleus_geodataframe(sample_dir: Path) -> Optional[object]:
         return None
 
 
+def to_microns(gdf, nucleus_gdf):
+    """Image-based methods (Cellpose, StarDist) save outlines in image pixels; nuclei are
+    in microns. An extent far beyond the nuclei's means pixels: convert."""
+    if nucleus_gdf is not None and len(nucleus_gdf) and gdf.total_bounds[2] > 2 * nucleus_gdf.total_bounds[2]:
+        print("[INFO] Outlines are in pixels; converting to microns")
+        gdf = gdf.set_geometry(gdf.geometry.scale(PIXEL_UM, PIXEL_UM, origin=(0, 0)))
+    return gdf
+
+
+NUCLEAR_METHODS = ["cellpose", "stardist", "mesmer_nuclear"]   # outline nuclei, not whole cells
+
+
+def generate_region_page(outlines: dict, sample_dir: Path, out_path: Path,
+                         width: float = 250.0, seed: int = 0, nuclei=None):
+    """Letter-size pages comparing outlines in the same three regions of the DAPI image.
+
+    Nuclear segmentations (10x nuclei first, if given) make up the first block, whole-cell
+    ones follow. outlines is {method: GeoSeries in microns}; nuclei is a GeoDataFrame.
+    Regions are drawn at random (fixed seed) from the tiles that hold at least the median
+    number of cells.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+    from matplotlib.collections import LineCollection
+    from matplotlib.lines import Line2D
+    import shapely
+    import tifffile
+
+    image = next((p for p in [sample_dir / "morphology_focus" / "morphology_focus_0000.ome.tif",
+                              sample_dir / "morphology_focus.ome.tif",
+                              sample_dir / "morphology_mip.ome.tif"] if p.exists()), None)
+    if image is None or not outlines:
+        print("[WARN] Region page skipped: no DAPI image or no outlines")
+        return
+    with tifffile.TiffFile(image, is_ome=False) as tif:   # this file's channel only, full resolution
+        dapi = tif.pages[0].asarray()
+    vmax = np.percentile(dapi[::4, ::4], 99.5)
+
+    reference = outlines.get("xenium")
+    centroids = (reference if reference is not None else next(iter(outlines.values()))).centroid
+    bins = [max(1, int(dapi.shape[i] * PIXEL_UM // width)) for i in (1, 0)]
+    tiles = np.histogram2d(centroids.x, centroids.y, bins=bins,
+                           range=[[0, bins[0] * width], [0, bins[1] * width]])[0]
+    candidates = np.argwhere((tiles > 0) & (tiles >= np.median(tiles[tiles > 0])))
+    picks = np.random.default_rng(seed).choice(len(candidates), min(3, len(candidates)), replace=False)
+    windows = candidates[picks] * width
+
+    def rings(shapes, x, y):
+        near = shapes.iloc[shapes.sindex.query(shapely.box(x, y, x + width, y + width))]
+        near = near.explode(index_parts=False)
+        return [np.asarray(g.exterior.coords) for g in near[near.geom_type == "Polygon"]]
+
+    # blocks of up to four methods: (section, [(name, shapes, 10x reference)])
+    nuclear = [(m, outlines[m], None) for m in NUCLEAR_METHODS if m in outlines]
+    if nuclei is not None and len(nuclei):
+        nuclear = [("10x nuclei", nuclei.geometry, None)] + [(m, g, nuclei.geometry) for m, g, _ in nuclear]
+    whole = [("10x cells" if m == "xenium" else m, g, None if m == "xenium" else reference)
+             for m, g in outlines.items() if m not in NUCLEAR_METHODS]
+    ncol, blocks, side = 4, 2, 1.52          # two blocks a page, panels in inches
+    sections = [(label, group[i:i + ncol])
+                for label, group in [("Nuclear segmentation", nuclear), ("Whole-cell segmentation", whole)]
+                for i in range(0, len(group), ncol)]
+    gap, title, head = 0.04, 0.5, 0.45
+    left = (8.5 - ncol * side) / 2 + 0.1
+    block_height = title + len(windows) * (side + gap)
+    with PdfPages(out_path) as pdf:
+        for start in range(0, len(sections), blocks):
+            fig = plt.figure(figsize=(8.5, 11))
+            for block, (label, panels) in enumerate(sections[start:start + blocks]):
+                fig.text(left / 8.5, 1 - (head + block * block_height + 0.09) / 11, label,
+                         fontsize=9, fontweight="bold", va="center")
+                for col, (name, shapes, under) in enumerate(panels):
+                    for i, (x, y) in enumerate(windows):
+                        top = head + block * block_height + title + i * (side + gap)
+                        ax = fig.add_axes([(left + col * side) / 8.5, 1 - (top + side) / 11,
+                                           (side - gap) / 8.5, side / 11])
+                        ax.set_xticks([])
+                        ax.set_yticks([])
+                        ax.imshow(dapi[int(y / PIXEL_UM):int((y + width) / PIXEL_UM),
+                                       int(x / PIXEL_UM):int((x + width) / PIXEL_UM)],
+                                  cmap="gray", vmin=0, vmax=vmax, extent=(x, x + width, y + width, y))
+                        if under is not None:   # 10x underneath, to show what changed
+                            ax.add_collection(LineCollection(rings(under, x, y), colors="#2f7bff", linewidths=0.6))
+                        color = "#2f7bff" if name.startswith("10x") else "#ee9b00"
+                        ax.add_collection(LineCollection(rings(shapes, x, y), colors=color, linewidths=0.5))
+                        ax.set_xlim(x, x + width)
+                        ax.set_ylim(y + width, y)
+                        if col == 0:
+                            ax.set_ylabel(f"region {i + 1}", fontsize=8)
+                        if i == 0:
+                            ax.set_title(f"{name}\n{len(shapes):,} outlines", fontsize=8)
+            fig.suptitle(f"Region comparison: three {width:.0f} um windows over DAPI",
+                         fontsize=10, y=1 - 0.12 / 11)
+            fig.legend(handles=[Line2D([], [], color="#ee9b00", label="method outlines"),
+                                Line2D([], [], color="#2f7bff", label="10x outlines")],
+                       loc="lower center", ncol=2, fontsize=8, frameon=False, borderaxespad=0.1)
+            pdf.savefig(fig, dpi=220)
+            plt.close(fig)
+    print(f"[INFO] Region page saved: {out_path}")
+
+
 def compute_morphological_metrics(gdf, adata, nucleus_gdf=None) -> Optional[pd.DataFrame]:
     """Compute per-cell morphological metrics from shapely polygon geometry.
 
@@ -196,7 +304,7 @@ def compute_morphological_metrics(gdf, adata, nucleus_gdf=None) -> Optional[pd.D
 
             joined = gpd.sjoin(
                 nuc_cents[["geometry", "_nuc_area"]],
-                gdf[["geometry"]],
+                gdf[["geometry"]].rename_axis(None),  # a named index would replace "index_right"
                 how="inner",
                 predicate="within",
             )
@@ -400,7 +508,7 @@ def _stitch_pdfs(pages: list, output: Path):
     except ImportError:
         # Fallback: ghostscript (usually available on HPC)
         result = subprocess.run(
-            ["gs", "-dBATCH", "-dNOPAUSE", "-q", "-sDEVICE=pdfwrite",
+            ["gs", "-dBATCH", "-dNOPAUSE", "-q", "-sDEVICE=pdfwrite", "-dAutoRotatePages=/None",
              f"-sOutputFile={output}", *[str(p) for p in existing]],
             capture_output=True, text=True,
         )
@@ -459,24 +567,23 @@ def generate_multi_sample_summary_page(method_data: dict, qc_dir: Path) -> Path:
 
 def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guide_dir: Path,
                         cv_metrics_path: Optional[Path] = None,
-                        multi_sample_summary_page: Optional[Path] = None):
+                        multi_sample_summary_page: Optional[Path] = None,
+                        region_page: Optional[Path] = None):
     """Generate the QC report by interleaving guide pages with R-generated plots.
 
-    Page order:
+    Page order (pages without data are left out):
         1. segmentation_qc_guide_pg1.pdf  (static guide)
-        2. R-generated QC summary
-        3. morpholgical_metrics_pg3.pdf   (static guide, if morpho data available)
-        4. R-generated morphological plots (if morpho data available)
-        5. R-generated cell type composition page (if annotation CSVs available)
-        6. R-generated prediction confidence by cell type page (if annotation CSVs available)
-        7. R-generated segger metrics page (if segger CSVs available)
+        2. region comparison (8 methods a page)
+        3. QC summary
+        4. morpholgical_metrics_pg3.pdf   (static guide)
+        5. morphological plots
+        6. cell type composition and counts
+        7. contamination heatmaps, then Segger metrics with MECR vs cell area
     """
     pdf_path      = qc_dir / "qc_report.pdf"
     qc_page        = qc_dir / "_temp_qc_page.pdf"
     morpho_page    = qc_dir / "_temp_morpho_page.pdf"
-    morpho_ct_pages = [qc_dir / f"_temp_morpho_page_morpho_ct_{i}.pdf" for i in range(1, 4)]
     celltype_page  = qc_dir / "_temp_celltype_page.pdf"
-    conf_page      = qc_dir / "_temp_celltype_page_conf.pdf"
     segger_page    = qc_dir / "_temp_celltype_page_segger.pdf"
 
     if not _QC_REPORT_R_SCRIPT.exists():
@@ -500,16 +607,14 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     pages = []
     if multi_sample_summary_page and multi_sample_summary_page.exists():
         pages.append(multi_sample_summary_page)
-    pages += [guide_pg1, qc_page]
+    pages.append(guide_pg1)
+    if region_page:
+        pages.append(region_page)
+    pages.append(qc_page)
     if morpho_page.exists():
         pages += [guide_pg3, morpho_page]
-    for p in morpho_ct_pages:
-        if p.exists():
-            pages.append(p)
     if celltype_page.exists():
         pages.append(celltype_page)
-    if conf_page.exists():
-        pages.append(conf_page)
     if segger_page.exists():
         pages.append(segger_page)
 
@@ -525,7 +630,7 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     compressed = qc_dir / "_temp_compressed.pdf"
     try:
         result = subprocess.run(
-            ["gs", "-dBATCH", "-dNOPAUSE", "-q", "-sDEVICE=pdfwrite",
+            ["gs", "-dBATCH", "-dNOPAUSE", "-q", "-sDEVICE=pdfwrite", "-dAutoRotatePages=/None",
              "-dPDFSETTINGS=/ebook", f"-sOutputFile={compressed}", str(pdf_path)],
             capture_output=True, text=True,
         )
@@ -537,7 +642,9 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     except Exception:
         pass  # ghostscript not available — use uncompressed PDF
 
-    cleanup = [qc_page, morpho_page, celltype_page, conf_page, segger_page, *morpho_ct_pages]
+    cleanup = [qc_page, morpho_page, celltype_page, segger_page]
+    if region_page:
+        cleanup.append(region_page)
     if multi_sample_summary_page:
         cleanup.append(multi_sample_summary_page)
     for p in cleanup:
@@ -727,7 +834,7 @@ def _run_multi_sample_qc(args):
                 # Load nucleus boundaries for this sample independently (no spatial overlap)
                 raw_dir = sample_dirs_map.get(sid)
                 nuc_gdf = load_nucleus_geodataframe(raw_dir) if raw_dir else None
-                mdf = compute_morphological_metrics(gdf, sample_adata, nucleus_gdf=nuc_gdf)
+                mdf = compute_morphological_metrics(to_microns(gdf, nuc_gdf), sample_adata, nucleus_gdf=nuc_gdf)
                 if mdf is not None:
                     # Suffix cell_id to match sc.concat obs_names format (cellid-sampleid)
                     mdf["cell_id"] = mdf["cell_id"].astype(str) + "-" + sid
@@ -766,12 +873,7 @@ def _run_multi_sample_qc(args):
 
         guide_dir = Path(__file__).parents[2] / "guide_pgs"
         ref_path = args.reference_path or ""
-        if ref_path:
-            _ref_stem = Path(ref_path).stem
-            _cv_cache = base_dir / f"classifier_cache_{_ref_stem}"
-        else:
-            _cv_cache = base_dir / "classifier_cache"
-        cv_metrics_path = _cv_cache / "cv_metrics.json"
+        cv_metrics_path = find_classifier_cache(base_dir, ref_path) / "cv_metrics.json"
 
         summary_page = generate_multi_sample_summary_page(method_data, qc_dir)
 
@@ -831,6 +933,14 @@ def generate_qc_plots(adata, method_name: str, output_dir: Path):
     plt.close(fig)
 
 
+def find_classifier_cache(base_dir: Path, reference_path: str = "") -> Path:
+    """The classifier writes its cache under its own data dir, which can be the
+    slide dir or the folder above it. Named after the reference h5ad stem."""
+    name = f"classifier_cache_{Path(reference_path).stem}" if reference_path else "classifier_cache"
+    return next((d / name for d in (base_dir, base_dir.parent) if (d / name).is_dir()),
+                base_dir / name)
+
+
 def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
                            reference_path: str = ""):
     """Compute segger QC metrics (contamination, MECR, sensitivity, quantized MECR area)
@@ -854,13 +964,7 @@ def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
         print(f"[WARN] segger_functions not importable — skipping segger metrics: {e}")
         return
 
-    # Marker cache sits at base_dir (slide/experiment dir level),
-    # named after the reference h5ad stem to support multiple references.
-    if reference_path:
-        ref_stem  = Path(reference_path).stem
-        cache_dir = base_dir / f"classifier_cache_{ref_stem}"
-    else:
-        cache_dir = base_dir / "classifier_cache"
+    cache_dir = find_classifier_cache(base_dir, reference_path)
     m_path  = cache_dir / "markers.pkl"
     gp_path = cache_dir / "gene_pairs.pkl"
     if not (m_path.exists() and gp_path.exists()):
@@ -955,7 +1059,12 @@ def compute_segger_metrics(method_data: dict, qc_dir: Path, base_dir: Path,
 
         # ── Contamination ──
         try:
-            contam_df = calculate_contamination(adata, markers, celltype_column="celltype_major")
+            # Cells without an outline have no position, so leave them out of the neighbour graph
+            placed = adata
+            if "cell_centroid_x" in adata.obs.columns and adata.obs["cell_centroid_x"].isna().any():
+                placed = adata[adata.obs["cell_centroid_x"].notna()].copy()
+                print(f"[INFO]   Contamination: {adata.n_obs - placed.n_obs} cells without an outline left out")
+            contam_df = calculate_contamination(placed, markers, celltype_column="celltype_major")
             if len(contam_df) > 0:
                 # Square source × target matrix — reshape long so all methods
                 # can share one CSV.
@@ -1240,6 +1349,7 @@ def main():
             print("[INFO] No nucleus boundaries found — nuclear_ratio will be skipped")
 
     cellspa_results = []
+    outlines = {}   # method → GeoSeries in microns, for the region comparison page
 
     for method, (adata, output_dir) in method_data.items():
         print(f"\n── {method} ──")
@@ -1269,6 +1379,8 @@ def main():
                 print(f"[INFO] No boundaries available for {method} — skipping morpho metrics")
                 return
 
+            gdf = to_microns(gdf, nucleus_gdf)
+            outlines[method] = gdf.geometry
             morpho_df = compute_morphological_metrics(gdf, adata, nucleus_gdf=nucleus_gdf)
             if morpho_df is not None:
                 _accumulate_family(merged_families, "morpho", morpho_df, method)
@@ -1299,17 +1411,19 @@ def main():
 
         # Discover cv_metrics.json from classifier cache (same logic as compute_segger_metrics)
         ref_path = args.reference_path or ""
-        if ref_path:
-            _ref_stem = Path(ref_path).stem
-            _cv_cache = base_dir / f"classifier_cache_{_ref_stem}"
-        else:
-            _cv_cache = base_dir / "classifier_cache"
-        cv_metrics_path = _cv_cache / "cv_metrics.json"
+        cv_metrics_path = find_classifier_cache(base_dir, ref_path) / "cv_metrics.json"
+
+        region_page = qc_dir / "_temp_region_page.pdf"
+        if args.sample_dir:
+            try:
+                generate_region_page(outlines, Path(args.sample_dir), region_page, nuclei=nucleus_gdf)
+            except Exception as e:
+                print(f"[WARN] Region page failed: {e}")
 
         @timed("Generate PDF report")
         def _pdf():
             return generate_pdf_report(comparison_csv, qc_dir, args.sample_id, guide_dir,
-                                       cv_metrics_path=cv_metrics_path)
+                                       cv_metrics_path=cv_metrics_path, region_page=region_page)
         pdf_path = _pdf()
         print(f"[INFO] Report: {pdf_path}")
 
