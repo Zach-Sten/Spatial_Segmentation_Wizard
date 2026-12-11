@@ -105,7 +105,7 @@ def first_frame(height):
     return ANSI.sub("", buf.getvalue().split("\033[H\033[J")[1])
 
 
-assert "✧" in first_frame(80) and "✧" not in first_frame(46) and "██" in first_frame(46)
+assert "✧" in first_frame(80) and "✧" not in first_frame(33) and "██" in first_frame(33)
 assert "██" not in first_frame(26)
 assert "Spatial Segmentation Wizard" in first_frame(26) and "Generate and run" in first_frame(26)
 print("PASS logo on a tall screen, compact title on a short one")

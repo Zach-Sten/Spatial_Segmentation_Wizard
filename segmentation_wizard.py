@@ -82,7 +82,7 @@ def banner():
     print("  ·    ✧      ✦  ·       ✧   ·    ✦      ·  ✧     ✦  ·")
     print("    ✦     ·  ✧      ·  ✦    ✧     ·   ✦    ·    ✧")
     print(f"{RESET}")
-    print(f"  {PURPLE}✦ ProSeg · Baysor · Cellpose · Mesmer · Segger · Bering · BIDCell · FastReseg · ComSeg ✦{RESET}")
+    print(f"  {PURPLE}✦ ProSeg · Baysor · Cellpose · Mesmer · StarDist · Segger · Bering · BIDCell · FastReseg · ComSeg ✦{RESET}")
     print(f"{'━' * w}")
     print()
 

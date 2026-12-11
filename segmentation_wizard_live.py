@@ -300,7 +300,7 @@ class Screen:
 
     def draw(self, lines):
         rows = self.height or shutil.get_terminal_size().lines
-        text = "\n".join(lines[:max(rows - 1, 5)])
+        text = "\n".join(lines[:max(rows, 5)])      # no newline after the last line, so no scroll
         self.out.write("\033[H\033[J" + text)
         self.out.flush()
 
@@ -462,7 +462,7 @@ def run_form(S, keys, out, height=None):
     cursor, status = 0, ""
     full = banner_lines()
     # same logo without the star rows, for terminals that cannot fit the full one
-    small = [l for l in full if re.search(r"[█╔╚]|ProSeg", l)] + [""]
+    small = [l for l in full if re.search(r"[█╔╚]|ProSeg", l)]
 
     def frame(editing=None):
         D = derive(S)
@@ -487,9 +487,8 @@ def run_form(S, keys, out, height=None):
             lines.append(f" {CYAN + '▸' + RESET if i == cursor else ' '} {BOLD if i == cursor else ''}{label}{RESET}")
         if status:
             lines += ["", f"   {RED}{status}{RESET}"]
-        # the logo goes on top only if it fits with room left for the longest list editor
-        base = len(lines) - (len(editing) if editing else 0)
-        room = (screen.height or shutil.get_terminal_size().lines) - base - 12
+        # the logo goes on top when it fits; an open list editor that needs the room takes it
+        room = (screen.height or shutil.get_terminal_size().lines) - len(lines)
         logo = full if room >= len(full) else small if room >= len(small) else None
         if logo:
             lines = logo + lines
