@@ -370,8 +370,16 @@ def replace_proseg_counts(adata, expected_counts_path: str):
 
 
 # ── Metadata logging ──
+def peak_memory_gib() -> float:
+    """Peak resident memory of this process or any child it waited for, in GiB."""
+    import resource, sys
+    rss = max(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+              resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    return rss / (1024 ** 3 if sys.platform == "darwin" else 1024 ** 2)   # bytes on macOS, KiB on Linux
+
+
 def save_run_metadata(output_dir: Path, method: str, config: dict, elapsed_seconds: float):
-    """Save a JSON file with run parameters and timing for reproducibility."""
+    """Save a JSON file with run parameters, timing and peak memory for reproducibility."""
     import json
     from datetime import datetime
 
@@ -380,6 +388,7 @@ def save_run_metadata(output_dir: Path, method: str, config: dict, elapsed_secon
         "timestamp": datetime.now().isoformat(),
         "elapsed_seconds": round(elapsed_seconds, 1),
         "elapsed_minutes": round(elapsed_seconds / 60, 1),
+        "peak_mem_gib": round(peak_memory_gib(), 1),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID", "local"),
         "slurm_cpus": os.environ.get("SLURM_CPUS_PER_TASK", "unknown"),
         "config": config,

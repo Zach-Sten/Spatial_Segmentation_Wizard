@@ -4,6 +4,7 @@
 # Usage:
 #   Rscript qc_report.R <comparison_csv> <qc_dir> <qc_page_pdf> <sample_id>
 #                       <morpho_page_pdf> <celltype_page_pdf> [<cv_metrics_json>]
+#                       [<runtime_csv> <runtime_page_pdf>]   (either may be "" to skip)
 #
 # The CSVs run_qc.py merges across methods (morpho.csv, segger_mecr.csv, etc.,
 # each with a `method` column) are auto-discovered from qc_dir if present — segger pages are only generated when those files exist.
@@ -215,6 +216,46 @@ pdf(qc_page_pdf, width = 8.5, height = 11)
     print(page1)
 dev.off()
 cat(sprintf("[INFO] QC page saved: %s\n", qc_page_pdf))
+
+
+# ── Runtime page: wall time and peak memory, nuclear and whole cell apart ───────
+
+runtime_csv <- if (length(args) >= 8) args[8] else ""
+if (nzchar(runtime_csv) && file.exists(runtime_csv) && length(args) >= 9) {
+    rt <- read.csv(runtime_csv)
+    rt$group  <- factor(rt$group, levels = c("Nuclear", "Whole cell"))
+    rt$method <- factor(rt$method, levels = rt$method[order(rt$group, -rt$wall_min)])
+    group_fill <- scale_fill_manual(values = c("Nuclear" = "#5B7FA6", "Whole cell" = "#D17A00"))
+
+    runtime_bars <- function(column, ylab, title, fmt) {
+        d <- rt; d$v <- d[[column]]
+        d$lab <- ifelse(is.na(d$v), "not recorded", fmt(d$v))
+        d$v[is.na(d$v)] <- 0
+        ggplot(d, aes(x = method, y = v, fill = group)) +
+            geom_col(width = 0.8) +
+            geom_text(aes(label = lab), hjust = -0.1, size = 2.6, family = font) +
+            coord_flip() +
+            scale_x_discrete(limits = rev) +
+            scale_y_continuous(expand = expansion(mult = c(0, 0.25))) +
+            facet_grid(group ~ ., scales = "free_y", space = "free_y") +
+            group_fill + labs(title = title, x = NULL, y = ylab) +
+            base_theme + theme(legend.position = "none",
+                               strip.text = element_text(face = "bold", size = 9, hjust = 0))
+    }
+    fmt_time <- function(m) ifelse(m >= 120, sprintf("%.1f h", m / 60), sprintf("%.0f min", m))
+    p_time <- runtime_bars("wall_min", "Wall time (minutes)", "Wall time per method", fmt_time)
+    p_mem  <- runtime_bars("peak_mem_gib", "Peak memory (GiB)", "Peak memory per method",
+                           function(g) sprintf("%.0f GiB", g))
+    runtime_page <- (p_time / p_mem) +
+        plot_annotation(
+            title    = sprintf("Compute — %s", sample_id),
+            subtitle = "Wall time summed over a method's jobs; memory is the largest of those jobs. ComSeg counts the merge job only.",
+            theme    = page_theme)
+    pdf(args[9], width = 8.5, height = 11)
+        print(runtime_page)
+    dev.off()
+    cat(sprintf("[INFO] Runtime page saved: %s\n", args[9]))
+}
 
 
 # ── Page 2: Morphological metrics ───────────────────────────────────────────────

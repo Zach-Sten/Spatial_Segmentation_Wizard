@@ -565,25 +565,61 @@ def generate_multi_sample_summary_page(method_data: dict, qc_dir: Path) -> Path:
     return out_path
 
 
+def collect_runtime(base_dir: Path, sample_id: str, qc_dir: Path) -> Optional[Path]:
+    """Write qc_dir/runtime.csv (method, group, wall_min, peak_mem_gib) from the run_metadata_*.json files.
+
+    Chained methods (BIDCell stages) write one file each: times add, memory is the largest.
+    Runs from before memory was recorded give NA for memory.
+    """
+    import json
+    rows = []
+    for folder in sorted(base_dir.glob("*_nuclear")) + sorted(base_dir.glob("*_reseg")):
+        if folder.name.startswith("xenium_export"):
+            continue
+        files = folder.glob(f"{sample_id}/run_metadata_*.json")
+        metas = []
+        for f in files:
+            try:
+                metas.append(json.loads(f.read_text()))
+            except (OSError, ValueError):
+                pass
+        if not metas:
+            continue
+        mems = [m["peak_mem_gib"] for m in metas if m.get("peak_mem_gib") is not None]
+        nuclear = folder.name.endswith("_nuclear")
+        rows.append({"method": folder.name.removesuffix("_nuclear" if nuclear else "_reseg"),
+                     "group": "Nuclear" if nuclear else "Whole cell",
+                     "wall_min": sum(m.get("elapsed_minutes", 0) for m in metas),
+                     "peak_mem_gib": max(mems) if mems else None})
+    if not rows:
+        return None
+    out = qc_dir / "runtime.csv"
+    pd.DataFrame(rows).to_csv(out, index=False)
+    return out
+
+
 def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guide_dir: Path,
                         cv_metrics_path: Optional[Path] = None,
                         multi_sample_summary_page: Optional[Path] = None,
-                        region_page: Optional[Path] = None):
+                        region_page: Optional[Path] = None,
+                        runtime_csv: Optional[Path] = None):
     """Generate the QC report by interleaving guide pages with R-generated plots.
 
     Page order (pages without data are left out):
         1. segmentation_qc_guide_pg1.pdf  (static guide)
-        2. region comparison (8 methods a page)
-        3. QC summary
-        4. morpholgical_metrics_pg3.pdf   (static guide)
-        5. morphological plots
-        6. cell type composition and counts
-        7. contamination heatmaps, then Segger metrics with MECR vs cell area
+        2. runtime: wall time and peak memory, nuclear and whole cell apart
+        3. region comparison (8 methods a page)
+        4. QC summary
+        5. morpholgical_metrics_pg3.pdf   (static guide)
+        6. morphological plots
+        7. cell type composition and counts
+        8. contamination heatmaps, then Segger metrics with MECR vs cell area
     """
     pdf_path      = qc_dir / "qc_report.pdf"
     qc_page        = qc_dir / "_temp_qc_page.pdf"
     morpho_page    = qc_dir / "_temp_morpho_page.pdf"
     celltype_page  = qc_dir / "_temp_celltype_page.pdf"
+    runtime_page   = qc_dir / "_temp_runtime_page.pdf"
     segger_page    = qc_dir / "_temp_celltype_page_segger.pdf"
 
     if not _QC_REPORT_R_SCRIPT.exists():
@@ -593,8 +629,8 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     r_args = ["Rscript", str(_QC_REPORT_R_SCRIPT),
               str(comparison_csv), str(qc_dir),
               str(qc_page), sample_id, str(morpho_page), str(celltype_page)]
-    if cv_metrics_path and cv_metrics_path.exists():
-        r_args.append(str(cv_metrics_path))
+    r_args += [str(cv_metrics_path) if cv_metrics_path and cv_metrics_path.exists() else "",
+               str(runtime_csv) if runtime_csv else "", str(runtime_page)]
     result = subprocess.run(r_args, capture_output=True, text=True)
     print(result.stdout)
     if result.returncode != 0:
@@ -608,6 +644,8 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     if multi_sample_summary_page and multi_sample_summary_page.exists():
         pages.append(multi_sample_summary_page)
     pages.append(guide_pg1)
+    if runtime_page.exists():
+        pages.append(runtime_page)
     if region_page:
         pages.append(region_page)
     pages.append(qc_page)
@@ -642,7 +680,7 @@ def generate_pdf_report(comparison_csv: Path, qc_dir: Path, sample_id: str, guid
     except Exception:
         pass  # ghostscript not available — use uncompressed PDF
 
-    cleanup = [qc_page, morpho_page, celltype_page, segger_page]
+    cleanup = [qc_page, morpho_page, celltype_page, runtime_page, segger_page]
     if region_page:
         cleanup.append(region_page)
     if multi_sample_summary_page:
@@ -1054,7 +1092,8 @@ def _run_single_sample_qc(args):
                 generate_region_page(outlines, sample_dir, region_page, nuclei=nucleus_gdf)
             except Exception as e:
                 print(f"[WARN] Region page failed: {e}")
-        return {"region_page": region_page}
+        return {"region_page": region_page,
+                "runtime_csv": collect_runtime(base_dir, args.sample_id, qc_dir)}
 
     cellspa_results = _compute_method_metrics(method_data, qc_dir, merged_families,
                                               total_transcripts, _morpho)

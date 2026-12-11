@@ -147,9 +147,12 @@ sample) or `qc/combined` (`--multi-sample`, which concatenates samples and suffi
 `-<sample>`). `scripts/r/qc_report.R` draws the pages and Ghostscript stitches them into
 `qc_report.pdf`.
 
-- **Page order**: guide, region comparison (2 pages), QC summary, morphology guide, morphology
+- **Page order**: guide, runtime (wall time and peak memory, nuclear and whole cell apart), region comparison (2 pages), QC summary, morphology guide, morphology
   box plots, cell types (composition plus counts with a broken y axis), contamination heatmaps,
   then the marker-metric pages (MECR, contamination, sensitivity, MECR vs area).
+- **Runtime page**: built from `run_metadata_*.json` in each `*_nuclear` / `*_reseg` folder (single-sample
+  only). `peak_mem_gib` is recorded by `save_run_metadata` (getrusage); runs from before that show
+  "not recorded". ComSeg's JSON is the merge job only; BIDCell stages add in time, memory is the largest.
 - **Region comparison**: nuclear methods first (10x nuclei, cellpose, stardist, mesmer_nuclear),
   then 10x cells and the whole-cell methods. Single-sample runs only.
 - **Method names**: the pipeline uses `comseg` and `fastreseg` (10x-cluster FastReseg). Results
