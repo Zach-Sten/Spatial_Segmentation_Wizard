@@ -565,32 +565,33 @@ def generate_multi_sample_summary_page(method_data: dict, qc_dir: Path) -> Path:
     return out_path
 
 
-def collect_runtime(base_dir: Path, sample_id: str, qc_dir: Path) -> Optional[Path]:
-    """Write qc_dir/runtime.csv (method, group, wall_min, peak_mem_gib) from the run_metadata_*.json files.
+def collect_runtime(base_dir: Path, sample_ids: list, qc_dir: Path) -> Optional[Path]:
+    """Write qc_dir/runtime.csv (sample, method, group, wall_min, peak_mem_gib) from the run_metadata_*.json files.
 
-    Chained methods (BIDCell stages) write one file each: times add, memory is the largest.
-    Runs from before memory was recorded give NA for memory.
+    One row per sample and method. Chained methods (BIDCell stages) write one file each: times add,
+    memory is the largest. Runs from before memory was recorded give NA for memory.
     """
     import json
     rows = []
     for folder in sorted(base_dir.glob("*_nuclear")) + sorted(base_dir.glob("*_reseg")):
         if folder.name.startswith("xenium_export"):
             continue
-        files = folder.glob(f"{sample_id}/run_metadata_*.json")
-        metas = []
-        for f in files:
-            try:
-                metas.append(json.loads(f.read_text()))
-            except (OSError, ValueError):
-                pass
-        if not metas:
-            continue
-        mems = [m["peak_mem_gib"] for m in metas if m.get("peak_mem_gib") is not None]
         nuclear = folder.name.endswith("_nuclear")
-        rows.append({"method": folder.name.removesuffix("_nuclear" if nuclear else "_reseg"),
-                     "group": "Nuclear" if nuclear else "Whole cell",
-                     "wall_min": sum(m.get("elapsed_minutes", 0) for m in metas),
-                     "peak_mem_gib": max(mems) if mems else None})
+        for sample_id in sample_ids:
+            metas = []
+            for f in folder.glob(f"{sample_id}/run_metadata_*.json"):
+                try:
+                    metas.append(json.loads(f.read_text()))
+                except (OSError, ValueError):
+                    pass
+            if not metas:
+                continue
+            mems = [m["peak_mem_gib"] for m in metas if m.get("peak_mem_gib") is not None]
+            rows.append({"sample": sample_id,
+                         "method": folder.name.removesuffix("_nuclear" if nuclear else "_reseg"),
+                         "group": "Nuclear" if nuclear else "Whole cell",
+                         "wall_min": sum(m.get("elapsed_minutes", 0) for m in metas),
+                         "peak_mem_gib": max(mems) if mems else None})
     if not rows:
         return None
     out = qc_dir / "runtime.csv"
@@ -993,7 +994,8 @@ def _run_multi_sample_qc(args):
     _finish_qc(cellspa_results, method_data, merged_families, qc_dir, base_dir,
                args.reference_path or "", f"Combined ({n} samples)",
                make_pages=lambda: {"multi_sample_summary_page":
-                                   generate_multi_sample_summary_page(method_data, qc_dir)})
+                                   generate_multi_sample_summary_page(method_data, qc_dir),
+                                   "runtime_csv": collect_runtime(base_dir, sample_ids, qc_dir)})
 
     elapsed = time.time() - t_start
     save_run_metadata(qc_dir, "qc", method_cfg, elapsed)
@@ -1093,7 +1095,7 @@ def _run_single_sample_qc(args):
             except Exception as e:
                 print(f"[WARN] Region page failed: {e}")
         return {"region_page": region_page,
-                "runtime_csv": collect_runtime(base_dir, args.sample_id, qc_dir)}
+                "runtime_csv": collect_runtime(base_dir, [args.sample_id], qc_dir)}
 
     cellspa_results = _compute_method_metrics(method_data, qc_dir, merged_families,
                                               total_transcripts, _morpho)

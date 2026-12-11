@@ -224,32 +224,45 @@ runtime_csv <- if (length(args) >= 8) args[8] else ""
 if (nzchar(runtime_csv) && file.exists(runtime_csv) && length(args) >= 9) {
     rt <- read.csv(runtime_csv)
     rt$group  <- factor(rt$group, levels = c("Nuclear", "Whole cell"))
-    rt$method <- factor(rt$method, levels = rt$method[order(rt$group, -rt$wall_min)])
-    group_fill <- scale_fill_manual(values = c("Nuclear" = "#5B7FA6", "Whole cell" = "#D17A00"))
+    rt$sample <- factor(rt$sample, levels = unique(rt$sample))
+    longest   <- tapply(rt$wall_min, rt$method, max)
+    rt$method <- factor(rt$method, levels = names(sort(longest, decreasing = TRUE)))
+    sample_fill <- scale_fill_manual(values = setNames(
+        c("#D17A00", "#0B5C63", "#A23B72", "#5B7FA6", "#778868", "#8C3B2A")[seq_along(levels(rt$sample))],
+        levels(rt$sample)))
 
     runtime_bars <- function(column, ylab, title, fmt) {
         d <- rt; d$v <- d[[column]]
         d$lab <- ifelse(is.na(d$v), "not recorded", fmt(d$v))
         d$v[is.na(d$v)] <- 0
-        ggplot(d, aes(x = method, y = v, fill = group)) +
-            geom_col(width = 0.8) +
-            geom_text(aes(label = lab), hjust = -0.1, size = 2.6, family = font) +
+        ggplot(d, aes(x = method, y = v, fill = sample)) +
+            geom_col(width = 0.8, position = position_dodge2(preserve = "single")) +
+            geom_text(aes(label = lab), position = position_dodge2(width = 0.8, preserve = "single"),
+                      hjust = -0.1, size = 2.2, family = font) +
             coord_flip() +
             scale_x_discrete(limits = rev) +
-            scale_y_continuous(expand = expansion(mult = c(0, 0.25))) +
+            scale_y_continuous(expand = expansion(mult = c(0, 0.3))) +
             facet_grid(group ~ ., scales = "free_y", space = "free_y") +
-            group_fill + labs(title = title, x = NULL, y = ylab) +
+            sample_fill + labs(title = title, x = NULL, y = ylab) +
             base_theme + theme(legend.position = "none",
-                               strip.text = element_text(face = "bold", size = 9, hjust = 0))
+                               strip.text.y = element_text(face = "bold", size = 9, angle = 0))
     }
     fmt_time <- function(m) ifelse(m >= 120, sprintf("%.1f h", m / 60), sprintf("%.0f min", m))
     p_time <- runtime_bars("wall_min", "Wall time (minutes)", "Wall time per method", fmt_time)
     p_mem  <- runtime_bars("peak_mem_gib", "Peak memory (GiB)", "Peak memory per method",
                            function(g) sprintf("%.0f GiB", g))
     runtime_page <- (p_time / p_mem) +
+        plot_layout(guides = "collect") &
+        theme(legend.position = "bottom", legend.title = element_blank(),
+              legend.text = element_text(size = 7, family = font),
+              legend.key.size = unit(0.35, "cm"))
+    runtime_page <- runtime_page +
         plot_annotation(
-            title    = sprintf("Compute — %s", sample_id),
-            subtitle = "Wall time summed over a method's jobs; memory is the largest of those jobs. ComSeg counts the merge job only.",
+            title    = sprintf("Compute - %s", sample_id),
+            subtitle = paste0(sprintf("Samples submitted and run (%d):\n", nlevels(rt$sample)),
+                              paste0("  ", levels(rt$sample), collapse = "\n"),
+                              "\nWall time summed over a method's jobs; memory is the largest of those jobs. ",
+                              "ComSeg counts the merge job only."),
             theme    = page_theme)
     pdf(args[9], width = 8.5, height = 11)
         print(runtime_page)
