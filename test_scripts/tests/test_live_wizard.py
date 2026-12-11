@@ -97,3 +97,15 @@ print("PASS Mesmer dropped without a membrane stain, kept in the answers")
 assert drive(filled(), ["DOWN"] * 11 + ["ENTER"])[0] == "run"
 assert drive(filled(), ["DOWN"] * 12 + ["ENTER"])[0] == "gen"
 print("PASS complete form returns run / gen")
+
+# 10. the logo shows on a tall screen and gives way to the compact title on a short one
+def first_frame(height):
+    buf, keys = io.StringIO(), iter(["UP", "ENTER"])
+    L.run_form(filled(), lambda: next(keys), buf, height=height)
+    return ANSI.sub("", buf.getvalue().split("\033[H\033[J")[1])
+
+
+assert "✧" in first_frame(80) and "✧" not in first_frame(46) and "██" in first_frame(46)
+assert "██" not in first_frame(26)
+assert "Spatial Segmentation Wizard" in first_frame(26) and "Generate and run" in first_frame(26)
+print("PASS logo on a tall screen, compact title on a short one")

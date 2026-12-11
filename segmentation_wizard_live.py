@@ -17,8 +17,10 @@ import re
 import copy
 import glob
 import select
+import io
 import shutil
 import argparse
+import contextlib
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime
@@ -284,6 +286,14 @@ class TtyKeys:
         return c
 
 
+def banner_lines():
+    """The wizard's logo, as lines (the step-by-step wizard prints it)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        W.banner()
+    return buf.getvalue().rstrip("\n").split("\n")
+
+
 class Screen:
     def __init__(self, out, height=None):
         self.out, self.height = out, height
@@ -450,6 +460,9 @@ def run_form(S, keys, out, height=None):
     """Draw the form and handle keys. Returns "run", "gen" or None (cancelled)."""
     screen = Screen(out, height)
     cursor, status = 0, ""
+    full = banner_lines()
+    # same logo without the star rows, for terminals that cannot fit the full one
+    small = [l for l in full if re.search(r"[█╔╚]|ProSeg", l)] + [""]
 
     def frame(editing=None):
         D = derive(S)
@@ -474,6 +487,12 @@ def run_form(S, keys, out, height=None):
             lines.append(f" {CYAN + '▸' + RESET if i == cursor else ' '} {BOLD if i == cursor else ''}{label}{RESET}")
         if status:
             lines += ["", f"   {RED}{status}{RESET}"]
+        # the logo goes on top only if it fits with room left for the longest list editor
+        base = len(lines) - (len(editing) if editing else 0)
+        room = (screen.height or shutil.get_terminal_size().lines) - base - 12
+        logo = full if room >= len(full) else small if room >= len(small) else None
+        if logo:
+            lines = logo + lines
         return D, rows, n, lines
 
     while True:
